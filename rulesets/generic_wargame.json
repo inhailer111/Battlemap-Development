@@ -1,33 +1,67 @@
 {
   "system_name": "Generic Wargame / Freeform",
-  "version": "1.0",
+  "version": "1.1",
   "mechanics": {
+    "grid_type": "none",
     "movement_unit": "inches",
     "diagonal_rule": "euclidean",
-    "dice_engine": "d6_pool"
+    "dice_engine": "d6_pool",
+    "day_vision_ft": 200,
+    "night_vision_ft": 60
+  },
+  "clock": {
+    "name": "Campaign Turn / Phase Clock",
+    "step_label": "+1 Phase",
+    "default_index": 1,
+    "blocks": [
+      {"range": "Phase 1", "label": "Dawn / Setup", "night": false},
+      {"range": "Phase 2", "label": "Morning / Turn 1", "night": false},
+      {"range": "Phase 3", "label": "Midday / Turn 2", "night": false},
+      {"range": "Phase 4", "label": "Afternoon / Turn 3", "night": false},
+      {"range": "Phase 5", "label": "Dusk / Turn 4", "night": true},
+      {"range": "Phase 6", "label": "Night / Turn 5", "night": true}
+    ]
+  },
+  "status_rings": {
+    "Wounded": "#ef4444",
+    "Pinned": "#f97316",
+    "Overwatch": "#3b82f6",
+    "Stunned": "#eab308",
+    "Marked": "#a855f7",
+    "Hidden": "#9ca3af"
+  },
+  "character_sheet": {
+    "layout": "generic",
+    "stats": [
+      {"key": "move", "label": "Move", "default": "6\""},
+      {"key": "skill", "label": "Skill / BS", "default": "3+"},
+      {"key": "strength", "label": "Strength", "default": "4"},
+      {"key": "toughness", "label": "Toughness", "default": "4"},
+      {"key": "save", "label": "Armor Save", "default": "4+"},
+      {"key": "morale", "label": "Leadership", "default": "7+"}
+    ]
   },
   "character_options": {
     "unit_types": [
-      {
-        "name": "Infantry Squad",
-        "base_size": "32mm",
-        "role": "Troops"
-      },
-      {
-        "name": "Elite Character",
-        "base_size": "40mm",
-        "role": "HQ / Leader"
-      },
-      {
-        "name": "Light Vehicle",
-        "base_size": "Hull",
-        "role": "Fast Attack"
-      },
-      {
-        "name": "Heavy Armor / Walker",
-        "base_size": "Hull",
-        "role": "Heavy Support"
-      }
+      {"name": "Infantry Squad", "base_size": "32mm", "role": "Troops"},
+      {"name": "Elite Character", "base_size": "40mm", "role": "HQ / Leader"},
+      {"name": "Light Vehicle", "base_size": "Hull", "role": "Fast Attack"},
+      {"name": "Heavy Armor / Walker", "base_size": "Hull", "role": "Heavy Support"}
     ]
-  }
+  },
+  "custom_tables": [
+    {
+      "id": "oracle_yes_no",
+      "name": "Universal GM Oracle (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 1, "No, and...", "Unfavorable outcome plus an unexpected complication."],
+        [2, 2, "No", "Straightforward failure or negative answer."],
+        [3, 3, "No, but...", "Not as hoped, yet a small opportunity opens up."],
+        [4, 4, "Yes, but...", "Succeeds with a minor cost, delay, or twist."],
+        [5, 5, "Yes", "Clean affirmative outcome."],
+        [6, 6, "Yes, and...", "Resounding success plus an extra advantage!"]
+      ]
+    }
+  ]
 }

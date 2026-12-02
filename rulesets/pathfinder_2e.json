@@ -1,0 +1,111 @@
+{
+  "system_name": "Pathfinder 2e (ORC)",
+  "version": "2.0 Remaster",
+  "license": "ORC License (Open RPG Creative License — Paizo Inc. Pathfinder Player Core mechanics)",
+  "mechanics": {
+    "grid_type": "square",
+    "movement_unit": "feet",
+    "diagonal_rule": "pf",
+    "dice_engine": "pf2e_d20",
+    "day_vision_ft": 120,
+    "night_vision_ft": 60
+  },
+  "clock": {
+    "name": "Exploration & Daily Prep Clock",
+    "step_label": "+1 Turn / Watch",
+    "default_index": 1,
+    "blocks": [
+      {"range": "00:00 – 06:00", "label": "Night Rest", "night": true},
+      {"range": "06:00 – 08:00", "label": "Daily Preparations", "night": false},
+      {"range": "08:00 – 12:00", "label": "Morning Exploration", "night": false},
+      {"range": "12:00 – 16:00", "label": "Afternoon / Refocus", "night": false},
+      {"range": "16:00 – 20:00", "label": "Evening / Treat Wounds", "night": false},
+      {"range": "20:00 – 24:00", "label": "Night Watch", "night": true}
+    ]
+  },
+  "status_rings": {
+    "Frightened": "#eab308",
+    "Off-Guard": "#f97316",
+    "Sickened": "#22c55e",
+    "Slowed": "#3b82f6",
+    "Prone": "#a855f7",
+    "Dying": "#ef4444"
+  },
+  "character_sheet": {
+    "layout": "pf2e",
+    "abilities": [
+      {"key": "str", "label": "STR", "default": 2},
+      {"key": "dex", "label": "DEX", "default": 1},
+      {"key": "con", "label": "CON", "default": 1},
+      {"key": "int", "label": "INT", "default": 0},
+      {"key": "wis", "label": "WIS", "default": 1},
+      {"key": "cha", "label": "CHA", "default": 0}
+    ]
+  },
+  "character_options": {
+    "classes": [
+      {"name": "Fighter", "hp_per_lvl": 10, "key_stat": "STR/DEX", "starting_gear": ["Longsword (1d8)", "Steel Shield", "Scale Mail"]},
+      {"name": "Cleric", "hp_per_lvl": 8, "key_stat": "WIS", "starting_gear": ["Mace (1d6)", "Religious Symbol", "Healer's Toolkit"]},
+      {"name": "Rogue", "hp_per_lvl": 8, "key_stat": "DEX", "starting_gear": ["Rapier (1d6)", "Shortbow (1d6)", "Leather Armor", "Thieves' Toolkit"]},
+      {"name": "Wizard", "hp_per_lvl": 6, "key_stat": "INT", "starting_gear": ["Staff (1d4)", "Spellbook", "Scroll"]},
+      {"name": "Ranger", "hp_per_lvl": 10, "key_stat": "DEX/STR", "starting_gear": ["Longbow (1d8)", "Shortsword (1d6)", "Hide Armor"]},
+      {"name": "Bard", "hp_per_lvl": 8, "key_stat": "CHA", "starting_gear": ["Rapier (1d6)", "Instrument", "Studded Leather"]},
+      {"name": "Druid", "hp_per_lvl": 8, "key_stat": "WIS", "starting_gear": ["Sickle (1d4)", "Wooden Shield", "Hide Armor"]},
+      {"name": "Witch", "hp_per_lvl": 6, "key_stat": "INT", "starting_gear": ["Dagger (1d4)", "Familiar", "Component Pouch"]}
+    ],
+    "ancestries": [
+      {"name": "Human", "hp": 8, "speed": 25},
+      {"name": "Elf", "hp": 6, "speed": 30},
+      {"name": "Dwarf", "hp": 10, "speed": 20},
+      {"name": "Gnome", "hp": 8, "speed": 25},
+      {"name": "Goblin", "hp": 6, "speed": 25},
+      {"name": "Halfling", "hp": 6, "speed": 25},
+      {"name": "Orc", "hp": 10, "speed": 25}
+    ]
+  },
+  "quick_rules": [
+    {"title": "3-Action Economy (◆ ◆ ◆)", "text": "Each turn you get 3 Actions + 1 Reaction. Strike (◆), Stride (◆), Raise a Shield (◆), Step (◆), Cast a Spell (usually ◆◆), Demoralize (◆), Recall Knowledge (◆)."},
+    {"title": "4 Degrees of Success (±10 Rule)", "text": "Beat DC by 10+ = Critical Success (double damage!). Meet/beat DC = Success. Below DC = Failure. Below DC by 10+ = Critical Failure. Natural 20 improves degree by 1 step; Natural 1 worsens by 1 step."},
+    {"title": "Multiple Attack Penalty (MAP)", "text": "2nd attack in a turn takes -5 (-4 with Agile weapon); 3rd+ attack takes -10 (-8 with Agile)."},
+    {"title": "TEML Proficiency", "text": "Untrained: +0. Trained: Level + 2. Expert: Level + 4. Master: Level + 6. Legendary: Level + 8."},
+    {"title": "Dying, Wounded & Hero Points", "text": "At 0 HP: gain Dying 1 (+Wounded). Recovery check DC = 10 + Dying. Spend 1 Hero Point to reroll a d20, or spend all Hero Points at 0 HP to stabilize immediately."}
+  ],
+  "conditions": [
+    {"name": "Off-Guard", "effect": "-2 circumstance penalty to AC (e.g., flanked, prone, grabbed)."},
+    {"name": "Frightened X", "effect": "-X status penalty to all checks and DCs; drops by 1 at end of your turn."},
+    {"name": "Prone", "effect": "Off-Guard (-2 AC) and -2 to attacks; spend 1 Action (Stand) to get up."},
+    {"name": "Grabbed", "effect": "Off-Guard and Immobilized; Manipulate actions need DC 5 flat check."},
+    {"name": "Slowed X", "effect": "Lose X actions at the start of your turn."},
+    {"name": "Sickened X", "effect": "-X status penalty to all checks & DCs; can't ingest items until retching (◆ Fort save)."},
+    {"name": "Stunned X", "effect": "Can't act; lose X actions."}
+  ],
+  "reference_items": [
+    {"name": "Stride (◆)", "detail": "Move up to your Speed (diagonal rule: 5-10-5-10 ft)."},
+    {"name": "Step (◆)", "detail": "Move 5 ft without triggering Reactions."},
+    {"name": "Raise a Shield (◆)", "detail": "Gain shield's AC bonus (+2) until your next turn."},
+    {"name": "Aid (◆ + ↺)", "detail": "Prep to help an ally; DC 15 check grants +1 (Crit: +2/+3) circumstance bonus."},
+    {"name": "Treat Wounds (10 min)", "detail": "DC 15 Medicine heals 2d8 HP (Crit: 4d8 HP)."}
+  ],
+  "custom_tables": [
+    {
+      "id": "pf2e_hazard",
+      "name": "Exploration Hazard / Trap (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 2, "Hidden Pit Trap (DC 18)", "Reflex DC 18 or fall 20 ft (10 bludgeoning); Perception DC 18 to spot."],
+        [3, 4, "Poisoned Dart Wall (DC 17)", "Trigger: pressure plate; +10 strike for 1d6 piercing + Fort DC 17 (1d4 poison)."],
+        [5, 6, "Haunt / Arcane Ward (DC 19)", "Will DC 19 or Frightened 2 (Crit Fail: Fleeing 1 round); Religion/Arcana to disable."]
+      ]
+    },
+    {
+      "id": "pf2e_treasure",
+      "name": "Quick Parcel / Consumables (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 2, "Minor Healing Elixir", "1d2 Elixirs of Life (Minor, 1d6 HP) + 15 gp."],
+        [3, 4, "Alchemical Gear", "2 Alchemist's Fire or Bottled Lightning + 20 gp."],
+        [5, 6, "Potency Rune / Scroll", "Fundamental Weapon Potency (+1) rune or Lv 2 Spell Scroll."]
+      ]
+    }
+  ]
+}

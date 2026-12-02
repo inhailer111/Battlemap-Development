@@ -12,21 +12,71 @@ from core.config import (
     STATUS_COLORS, TERRAIN, Zoom, Tokens,
 )
 from core.math_utils import Snap, snap_point_to_grid
+from map_canvas.authoring_items import HazardItem, PinItem, draw_structural_hp_badge
+
+
+_VISION_CLS = None
+_HIDDEN_IN_FOG_FN = None
+_GET_PROP_ASSET_FN = None
+_GET_PROP_PIXMAP_FN = None
+
+_BLD_LABEL_FONT = None
+_BLD_LABEL_FM = None
+_SEL_DASH_PEN = None
+_ROAD_MID_PEN = None
+_WALL_DEF_PEN = None
+_WALL_SEL_PEN = None
+_DOOR_NOTCH_BRUSH = QBrush(QColor("#3a2a1a"))
 
 
 def _vision():
-    from map_canvas.vision import Vision
-    return Vision
+    global _VISION_CLS
+    if _VISION_CLS is None:
+        from map_canvas.vision import Vision
+        _VISION_CLS = Vision
+    return _VISION_CLS
 
 
 def hidden_in_fog(item):
-    from map_canvas.vision import hidden_in_fog as _hif
-    return _hif(item)
+    global _HIDDEN_IN_FOG_FN
+    if _HIDDEN_IN_FOG_FN is None:
+        from map_canvas.vision import hidden_in_fog as _hif
+        _HIDDEN_IN_FOG_FN = _hif
+    return _HIDDEN_IN_FOG_FN(item)
 
 
 def get_prop_asset(kind):
-    from map_canvas.world_assets import get_prop_asset as _gpa
-    return _gpa(kind)
+    global _GET_PROP_ASSET_FN
+    if _GET_PROP_ASSET_FN is None:
+        from map_canvas.world_assets import get_prop_asset as _gpa
+        _GET_PROP_ASSET_FN = _gpa
+    return _GET_PROP_ASSET_FN(kind)
+
+
+def get_prop_pixmap(kind):
+    global _GET_PROP_PIXMAP_FN
+    if _GET_PROP_PIXMAP_FN is None:
+        from map_canvas.world_assets import get_prop_pixmap as _gpp
+        _GET_PROP_PIXMAP_FN = _gpp
+    return _GET_PROP_PIXMAP_FN(kind)
+
+
+def _shared_pens():
+    global _SEL_DASH_PEN, _ROAD_MID_PEN, _WALL_DEF_PEN, _WALL_SEL_PEN, _BLD_LABEL_FONT, _BLD_LABEL_FM
+    if _SEL_DASH_PEN is None:
+        _SEL_DASH_PEN = QPen(QColor("#f59e0b"), 2, Qt.DashLine)
+        _SEL_DASH_PEN.setCosmetic(True)
+        _ROAD_MID_PEN = QPen(QColor("#f3efe0"), 2, Qt.DashLine)
+        _ROAD_MID_PEN.setCosmetic(True)
+        _WALL_DEF_PEN = QPen(QColor("#2b2b2b"), 3)
+        _WALL_DEF_PEN.setCosmetic(True)
+        _WALL_SEL_PEN = QPen(QColor("#f59e0b"), 3)
+        _WALL_SEL_PEN.setCosmetic(True)
+        _BLD_LABEL_FONT = QFont()
+        _BLD_LABEL_FONT.setBold(True)
+        _BLD_LABEL_FONT.setPixelSize(12)
+        _BLD_LABEL_FM = QFontMetricsF(_BLD_LABEL_FONT)
+    return _SEL_DASH_PEN, _ROAD_MID_PEN, _WALL_DEF_PEN, _WALL_SEL_PEN, _BLD_LABEL_FONT, _BLD_LABEL_FM
 
 
 # ----------------------------------------------------------------------------- items
@@ -78,6 +128,7 @@ class StrokeItem(PlayerSafe, QGraphicsPathItem):
         super().__init__()
         self.pts = [QPointF(p) for p in pts]
         self.color, self.width, self.fill = QColor(color), width, fill
+        self.floor = "1F"
         self.setFlags(QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable)
         self.setZValue(5)
         self.rebuild()
@@ -104,8 +155,11 @@ class StrokeItem(PlayerSafe, QGraphicsPathItem):
         self.setPath(path)
 
     def to_dict(self):
-        return {"type": "stroke", "color": self.color.name(), "width": self.width, "fill": self.fill,
-                "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        d = {"type": "stroke", "color": self.color.name(), "width": self.width, "fill": self.fill,
+             "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
 
 class TokenItem(Snappy, QGraphicsItem):
@@ -113,18 +167,24 @@ class TokenItem(Snappy, QGraphicsItem):
 
     def __init__(self, name, initials, color, size=1, player=False, vision_mod=0,
                  statuses=None, aura_ft=0, aura_color="#3b82f6", image_path="",
-                 ruleset="", category="", profile_name="", profile=None):
+                 ruleset="", category="", profile_name="", profile=None,
+                 light_ft=0, light_cone=360, facing=0.0, light_color="#fef08a"):
         super().__init__()
         self.name, self.initials, self.color, self.size = name, initials, QColor(color), size
         self.player, self.vision_mod = player, vision_mod
         self.statuses = list(statuses) if statuses else []
         self.aura_ft = int(aura_ft)
         self.aura_color = QColor(aura_color)
+        self.light_ft = max(0, int(light_ft or 0))
+        self.light_cone = max(15, min(360, int(light_cone or 360)))
+        self.facing = float(facing or 0.0) % 360.0
+        self.light_color = QColor(light_color or "#fef08a")
         self.image_path = image_path or ""
         self.ruleset = ruleset or ""
         self.category = category or ""
         self.profile_name = profile_name or ""
         self.profile = dict(profile) if isinstance(profile, dict) else {}
+        self.floor = "1F"
         self._pix = QPixmap(self.image_path) if self.image_path else QPixmap()
         self._D = self.enlarged()
         self.setFlags(QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable |
@@ -134,7 +194,10 @@ class TokenItem(Snappy, QGraphicsItem):
     def props(self):
         return {"name": self.name, "initials": self.initials, "color": self.color.name(), "size": self.size,
                 "player": self.player, "vision_mod": self.vision_mod, "statuses": list(self.statuses),
-                "aura_ft": self.aura_ft, "aura_color": self.aura_color.name(), "image_path": self.image_path,
+                "aura_ft": self.aura_ft, "aura_color": self.aura_color.name(),
+                "light_ft": self.light_ft, "light_cone": self.light_cone,
+                "facing": self.facing, "light_color": self.light_color.name(),
+                "image_path": self.image_path,
                 "ruleset": self.ruleset, "category": self.category,
                 "profile_name": self.profile_name, "profile": dict(self.profile)}
 
@@ -146,6 +209,10 @@ class TokenItem(Snappy, QGraphicsItem):
         self.statuses = list(d.get("statuses", []))
         self.aura_ft = int(d.get("aura_ft", 0))
         self.aura_color = QColor(d.get("aura_color", "#3b82f6"))
+        self.light_ft = max(0, int(d.get("light_ft", self.light_ft) or 0))
+        self.light_cone = max(15, min(360, int(d.get("light_cone", self.light_cone) or 360)))
+        self.facing = float(d.get("facing", self.facing) or 0.0) % 360.0
+        self.light_color = QColor(d.get("light_color", self.light_color.name()) or "#fef08a")
         self.image_path = d.get("image_path", "")
         self.ruleset = d.get("ruleset", self.ruleset)
         self.category = d.get("category", self.category)
@@ -159,6 +226,8 @@ class TokenItem(Snappy, QGraphicsItem):
     def to_dict(self):
         d = {"type": "token", "x": self.pos().x(), "y": self.pos().y()}
         d.update(self.props())
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
         return d
 
     def circle(self):
@@ -249,6 +318,21 @@ class TokenItem(Snappy, QGraphicsItem):
             p.setPen(QPen(QColor("#ffffff"), 2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(r.adjusted(5, 5, -5, -5))
+        if self.light_ft > 0 and self.light_cone < 360:
+            # Directional flashlight / headlamp facing arrow on token rim
+            ang = math.radians(self.facing)
+            rad = r.width() * 0.5 + 3.0
+            tip = QPointF(c.x() + math.cos(ang) * (rad + 7.0), c.y() + math.sin(ang) * (rad + 7.0))
+            left = QPointF(c.x() + math.cos(ang - 0.32) * (rad - 1.0), c.y() + math.sin(ang - 0.32) * (rad - 1.0))
+            right = QPointF(c.x() + math.cos(ang + 0.32) * (rad - 1.0), c.y() + math.sin(ang + 0.32) * (rad - 1.0))
+            tri = QPainterPath()
+            tri.moveTo(tip)
+            tri.lineTo(left)
+            tri.lineTo(right)
+            tri.closeSubpath()
+            p.setPen(QPen(QColor("#0f172a"), 1.5))
+            p.setBrush(self.light_color)
+            p.drawPath(tri)
         if self.statuses:
             rad = r.width() / 2
             dot_r = max(4.0, rad * 0.17)
@@ -284,6 +368,7 @@ class PolyItem(PlayerSafe, Snappy, QGraphicsPathItem):
     def __init__(self, pts, style, width=0):
         super().__init__()
         self.pts, self.style, self.width = [QPointF(p) for p in pts], style, width
+        self.floor = "1F"
         self.setFlags(ENV_FLAGS)
         self.rebuild()
 
@@ -296,15 +381,37 @@ class PolyItem(PlayerSafe, Snappy, QGraphicsPathItem):
         self.style_pen()
 
     def to_dict(self):
-        return {"type": self.kind, "style": self.style, "width": self.width,
-                "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        d = {"type": self.kind, "style": self.style, "width": self.width,
+             "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
 
 class RoadItem(PolyItem):
     kind = "road"
+    _STYLE_ALIASES = {
+        "Asphalt": "Paved",
+    }
+
     def __init__(self, pts, style="Paved", width=20):
-        super().__init__(pts, style, width)
+        super().__init__(pts, self._resolve_style_name(style), width)
         self.setZValue(-5)
+
+    @classmethod
+    def _resolve_style_name(cls, style):
+        key = cls._STYLE_ALIASES.get(style, style)
+        if key in ROAD_STYLES:
+            return key
+        if "Paved" in ROAD_STYLES:
+            return "Paved"
+        return next(iter(ROAD_STYLES))
+
+    def _road_style(self):
+        resolved = self._resolve_style_name(self.style)
+        if resolved != self.style:
+            self.style = resolved
+        return ROAD_STYLES[resolved]
 
     def to_dict(self):
         d = super().to_dict()
@@ -312,34 +419,73 @@ class RoadItem(PolyItem):
         return d
 
     def style_pen(self):
-        self.setPen(QPen(QColor(ROAD_STYLES[self.style][0]), self.width * UNITS_PER_FT,
+        st = self._road_style()
+        self._st_color = QColor(st[0])
+        self._st_dashed = bool(st[1])
+        self._cached_w_key = None
+        self._cached_road_pen = None
+        self.setPen(QPen(self._st_color, self.width * UNITS_PER_FT,
                          Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         self.setBrush(Qt.NoBrush)
 
     def paint(self, p, option, widget=None):
+        st_color = getattr(self, "_st_color", None)
+        if st_color is None:
+            st = self._road_style()
+            st_color = self._st_color = QColor(st[0])
+            self._st_dashed = bool(st[1])
+            self._cached_w_key = None
+            self._cached_road_pen = None
         z = p.worldTransform().m11()
-        p.setRenderHint(QPainter.Antialiasing)
         p.setBrush(Qt.NoBrush)
-        w = max(self.width * UNITS_PER_FT, 3 / z)
-        p.setPen(QPen(QColor(ROAD_STYLES[self.style][0]), w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPath(self.path())
+        w = max(self.width * UNITS_PER_FT, 3.0 / max(1e-6, z))
+        w_key = round(w, 1)
+        if self._cached_w_key != w_key or self._cached_road_pen is None:
+            self._cached_w_key = w_key
+            self._cached_road_pen = QPen(st_color, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(self._cached_road_pen)
+        path = self.path()
+        p.drawPath(path)
+        sel_pen, mid_pen, *_ = _shared_pens()
         if self.isSelected() and not (widget is not None and widget.property("player_view")):
-            sel = QPen(QColor("#f59e0b"), 2, Qt.DashLine)
-            sel.setCosmetic(True)
-            p.setPen(sel)
+            p.setPen(sel_pen)
             p.drawPath(self.shape())
-        if ROAD_STYLES[self.style][1] and self.width * UNITS_PER_FT * z >= 6:
-            mid = QPen(QColor("#f3efe0"), 2, Qt.DashLine)
-            mid.setCosmetic(True)
-            p.setPen(mid)
-            p.drawPath(self.path())
+        if self._st_dashed and self.width * UNITS_PER_FT * z >= 6.0:
+            p.setPen(mid_pen)
+            p.drawPath(path)
 
 
 class FenceItem(PolyItem):
     kind = "fence"
-    def __init__(self, pts, style="Wood", width=1):
+    def __init__(self, pts, style="Wood", width=1, hp_max=0, hp_cur=None):
         super().__init__(pts, style, width or 1)
+        self.hp_max = max(0, int(hp_max or 0))
+        self.hp_cur = max(0, int(self.hp_max if hp_cur is None else hp_cur))
         self.setZValue(3)
+
+    def set_fortification(self, hp: int):
+        self.hp_max = max(0, int(hp))
+        self.hp_cur = self.hp_max
+        self.update()
+
+    def apply_damage(self, dmg: int) -> bool:
+        if self.hp_max <= 0:
+            return False
+        self.hp_cur = max(0, self.hp_cur - int(dmg))
+        self.update()
+        return self.hp_cur <= 0
+
+    def repair(self):
+        if self.hp_max > 0:
+            self.hp_cur = self.hp_max
+            self.update()
+
+    def to_dict(self):
+        d = super().to_dict()
+        if self.hp_max > 0:
+            d["hp_max"] = self.hp_max
+            d["hp_cur"] = self.hp_cur
+        return d
 
     def style_pen(self):
         color, w = FENCE_STYLES[self.style]
@@ -347,7 +493,7 @@ class FenceItem(PolyItem):
         self.setBrush(Qt.NoBrush)
 
     def boundingRect(self):
-        m = 6 * self.width
+        m = max(24, 6 * self.width)
         return super().boundingRect().adjusted(-m, -m, m, m)
 
     def shape(self):
@@ -356,23 +502,32 @@ class FenceItem(PolyItem):
         return st.createStroke(self.path())
 
     def paint(self, p, option, widget=None):
-        if widget is not None and widget.property("player_view") and hidden_in_fog(self):
+        on_tv = widget is not None and widget.property("player_view")
+        if on_tv and hidden_in_fog(self):
             return
         p.setRenderHint(QPainter.Antialiasing)
-        super().paint(p, option, widget)
-        if self.style == "Wood":
-            n = max(1, round(self.path().length() / (CELL / 2 * self.width)))
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#4a2f17"))
-            for i in range(n + 1):
-                p.drawEllipse(self.path().pointAtPercent(i / n), 4 * self.width, 4 * self.width)
-        elif self.style == "Stone wall":
-            p.setPen(QPen(QColor("#bdbdbd"), 4 * self.width, Qt.SolidLine, Qt.RoundCap))
+        if self.hp_max > 0 and self.hp_cur <= 0:
+            breach_pen = QPen(QColor("#ef4444"), max(3, self.pen().widthF() * 0.7), Qt.DashLine, Qt.RoundCap)
+            p.setPen(breach_pen)
+            p.setBrush(Qt.NoBrush)
             p.drawPath(self.path())
+        else:
+            super().paint(p, option, widget)
+            if self.style == "Wood":
+                n = max(1, round(self.path().length() / (CELL / 2 * self.width)))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#4a2f17"))
+                for i in range(n + 1):
+                    p.drawEllipse(self.path().pointAtPercent(i / n), 4 * self.width, 4 * self.width)
+            elif self.style == "Stone wall":
+                p.setPen(QPen(QColor("#bdbdbd"), 4 * self.width, Qt.SolidLine, Qt.RoundCap))
+                p.drawPath(self.path())
+        if self.hp_max > 0 and self.path().length() > 0:
+            draw_structural_hp_badge(p, self.path().pointAtPercent(0.5), self.hp_cur, self.hp_max)
 
 
 class DoorWallItem(Snappy, QGraphicsPathItem):
-    def __init__(self, pts, kind="door", is_open=False, is_door=None):
+    def __init__(self, pts, kind="door", is_open=False, is_door=None, hp_max=0, hp_cur=None):
         super().__init__()
         self.pts = [QPointF(p) for p in pts]
         if is_door is not None and kind == "door":
@@ -380,9 +535,32 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
         else:
             self.kind = kind if kind in ("door", "window", "wall") else "door"
         self.is_open = bool(is_open)
+        self.hp_max = max(0, int(hp_max or 0))
+        self.hp_cur = max(0, int(self.hp_max if hp_cur is None else hp_cur))
+        self.floor = "1F"
         self.setFlags(ENV_FLAGS)
         self.setZValue(6)
         self.rebuild()
+
+    def set_fortification(self, hp: int):
+        self.hp_max = max(0, int(hp))
+        self.hp_cur = self.hp_max
+        self.update()
+
+    def apply_damage(self, dmg: int) -> bool:
+        if self.hp_max <= 0:
+            return False
+        self.hp_cur = max(0, self.hp_cur - int(dmg))
+        breached = self.hp_cur <= 0
+        if breached and self.interactive:
+            self.is_open = True
+        self.update()
+        return breached
+
+    def repair(self):
+        if self.hp_max > 0:
+            self.hp_cur = self.hp_max
+            self.update()
 
     @property
     def is_door(self):
@@ -406,6 +584,9 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
         self.setPath(path)
         self.setPen(QPen(QColor("#f59e0b"), 8))
 
+    def boundingRect(self):
+        return super().boundingRect().adjusted(-28, -24, 28, 24)
+
     def shape(self):
         st = QPainterPathStroker()
         st.setWidth(18)
@@ -417,30 +598,39 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
             self.update()
 
     def to_dict(self):
-        return {"type": "doorwall", "kind": self.kind, "is_door": self.is_door, "is_open": self.is_open,
-                "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        d = {"type": "doorwall", "kind": self.kind, "is_door": self.is_door, "is_open": self.is_open,
+             "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        if self.hp_max > 0:
+            d["hp_max"] = self.hp_max
+            d["hp_cur"] = self.hp_cur
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
         if on_tv and hidden_in_fog(self):
             return
         p.setRenderHint(QPainter.Antialiasing)
+        breached = (self.hp_max > 0 and self.hp_cur <= 0)
         if self.kind == "door":
-            color = QColor("#22c55e") if self.is_open else QColor("#f59e0b")
-            style = Qt.DashLine if self.is_open else Qt.SolidLine
+            color = QColor("#ef4444") if breached else (QColor("#22c55e") if self.is_open else QColor("#f59e0b"))
+            style = Qt.DashLine if (self.is_open or breached) else Qt.SolidLine
             p.setPen(QPen(color, 7, style, Qt.RoundCap))
             p.drawPath(self.path())
         elif self.kind == "window":
-            p.setPen(QPen(QColor("#1e293b"), 7, Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(QColor("#7f1d1d") if breached else QColor("#1e293b"), 7, Qt.SolidLine, Qt.RoundCap))
             p.drawPath(self.path())
-            glass_style = Qt.DashLine if self.is_open else Qt.SolidLine
-            p.setPen(QPen(QColor("#38bdf8"), 3.5, glass_style, Qt.RoundCap))
+            glass_style = Qt.DashLine if (self.is_open or breached) else Qt.SolidLine
+            p.setPen(QPen(QColor("#ef4444") if breached else QColor("#38bdf8"), 3.5, glass_style, Qt.RoundCap))
             p.drawPath(self.path())
         else:
             if on_tv:
                 return
             p.setPen(QPen(QColor("#60a5fa"), 5, Qt.SolidLine, Qt.RoundCap))
             p.drawPath(self.path())
+        if self.hp_max > 0 and self.path().length() > 0 and (self.isSelected() or self.hp_cur < self.hp_max or not on_tv):
+            draw_structural_hp_badge(p, self.path().pointAtPercent(0.5), self.hp_cur, self.hp_max)
         if self.isSelected() and not on_tv:
             sel = QPen(QColor("#ffffff"), 2, Qt.DashLine)
             sel.setCosmetic(True)
@@ -449,63 +639,201 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
 
 
 class BuildingItem(Snappy, QGraphicsItem):
-    def __init__(self, kind, w, h, label="", interior_done=False):
+    def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0):
         super().__init__()
         self.kind, self.w, self.h, self.label = kind, w, h, label
+        self.zone = zone or ""
+        self.angle = float(angle or 0.0)
         self.interior_done = bool(interior_done)
         self.has_player_inside = False
+        self.floor = "1F"
         self.setFlags(ENV_FLAGS)
         self.setZValue(2)
+        self.setTransformOriginPoint(w / 2.0, h / 2.0)
+        if abs(self.angle) > 1e-4:
+            self.setRotation(self.angle)
+
+    def world_corners(self):
+        pts = [
+            self.mapToScene(QPointF(0.0, 0.0)),
+            self.mapToScene(QPointF(self.w, 0.0)),
+            self.mapToScene(QPointF(self.w, self.h)),
+            self.mapToScene(QPointF(0.0, self.h)),
+        ]
+        return [(pt.x(), pt.y()) for pt in pts]
+
+    def contains_scene_point(self, pt: QPointF) -> bool:
+        lp = self.mapFromScene(pt)
+        return 0.0 <= lp.x() <= self.w and 0.0 <= lp.y() <= self.h
 
     def props(self):
-        return {"kind": self.kind, "label": self.label}
+        return {"kind": self.kind, "label": self.label, "zone": self.zone, "angle": self.angle}
 
     def set_props(self, d):
         self.kind, self.label = d["kind"], d["label"]
+        if "zone" in d:
+            self.zone = d["zone"] or ""
+        if "angle" in d:
+            self.angle = float(d["angle"] or 0.0)
+            self.setRotation(self.angle)
+        self._refresh_paint_cache()
         self.update()
 
     def set_rect(self, r):
         self.prepareGeometryChange()
         self.setPos(r.topLeft())
         self.w, self.h = r.width(), r.height()
+        self.setTransformOriginPoint(self.w / 2.0, self.h / 2.0)
+        self._refresh_geom_cache()
+
+    def _refresh_geom_cache(self):
+        w, h = self.w, self.h
+        self._brect = QRectF(-4, -4, w + 8, h + 8)
+        self._r_full = QRectF(0, 0, w, h)
+        if w >= h:
+            self._r_half1 = QRectF(0, 0, w, h * 0.5)
+            self._r_half2 = QRectF(0, h * 0.5, w, h * 0.5)
+            self._ridge_line = QLineF(8, h * 0.5, w - 8, h * 0.5)
+        else:
+            self._r_half1 = QRectF(0, 0, w * 0.5, h)
+            self._r_half2 = QRectF(w * 0.5, 0, w * 0.5, h)
+            self._ridge_line = QLineF(w * 0.5, 8, w * 0.5, h - 8)
+        self._r_door = QRectF(w * 0.5 - 20, h - 6, 40, 12) if w >= 60 else None
+        self._elided_cache = None
 
     def to_dict(self):
-        return {"type": "building", "kind": self.kind, "label": self.label, "w": self.w, "h": self.h,
-                "interior_done": self.interior_done, "x": self.pos().x(), "y": self.pos().y()}
+        d = {"type": "building", "kind": self.kind, "label": self.label, "zone": self.zone,
+             "angle": self.angle, "w": self.w, "h": self.h, "interior_done": self.interior_done,
+             "x": self.pos().x(), "y": self.pos().y()}
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
     def boundingRect(self):
-        return QRectF(-4, -4, self.w + 8, self.h + 8)
+        br = getattr(self, "_brect", None)
+        if br is None:
+            self._refresh_geom_cache()
+            br = self._brect
+        return br
 
     def shape(self):
         p = QPainterPath()
         p.addRect(0, 0, self.w, self.h)
         return p
 
+    _KIND_COLORS = {
+        "house": "#a85d3c",
+        "duplex": "#9c563a",
+        "apartments": "#7d5448",
+        "cottage": "#a86540",
+        "hab": "#5e6d7e",
+        "shop": "#4f6d8f",
+        "market": "#4b6f8f",
+        "clinic": "#58899c",
+        "pharmacy": "#4e8396",
+        "medbay": "#58899c",
+        "police": "#3f5878",
+        "gun_shop": "#4e5b6e",
+        "fire_station": "#963d3d",
+        "hardware": "#946f3c",
+        "gas_station": "#8f753a",
+        "smith": "#755a45",
+        "relay": "#4d6b7a",
+        "inn": "#8a6a3b",
+        "tavern": "#8a6239",
+        "hall": "#7c6748",
+        "shrine": "#7a7890",
+        "barn": "#943d3d",
+        "granary": "#9c6d3b",
+        "warehouse": "#6d737d",
+        "depot": "#646c78",
+        "bunker": "#58606a",
+        "hangar": "#5f6874",
+    }
+
+    _KIND_COLOR_ALIASES = {
+        "house": "House",
+        "duplex": "House",
+        "apartments": "House",
+        "cottage": "House",
+        "hab": "House",
+        "shop": "Shop",
+        "market": "Shop",
+        "clinic": "Shop",
+        "pharmacy": "Shop",
+        "police": "Shop",
+        "gun_shop": "Shop",
+        "hardware": "Shop",
+        "gas_station": "Shop",
+        "fire_station": "Shop",
+        "smith": "Shop",
+        "medbay": "Shop",
+        "relay": "Shop",
+        "inn": "Inn",
+        "tavern": "Inn",
+        "hall": "Inn",
+        "shrine": "Inn",
+        "barn": "Barn",
+        "granary": "Barn",
+        "warehouse": "Warehouse",
+        "depot": "Warehouse",
+        "bunker": "Warehouse",
+        "hangar": "Warehouse",
+    }
+
+    def _base_color(self):
+        if self.kind in BUILDING_KINDS:
+            return QColor(BUILDING_KINDS[self.kind])
+        key = str(self.kind).lower()
+        if key in self._KIND_COLORS:
+            return QColor(self._KIND_COLORS[key])
+        alias = self._KIND_COLOR_ALIASES.get(key)
+        if alias and alias in BUILDING_KINDS:
+            return QColor(BUILDING_KINDS[alias])
+        return QColor("#888888")
+
+    def _refresh_paint_cache(self):
+        base = self._base_color()
+        self._c_base = base
+        self._c_light = base.lighter(115)
+        self._c_dark = base.darker(115)
+        self._c_ridge_pen = QPen(base.darker(160), 1.5)
+        self._c_ridge_pen.setCosmetic(True)
+        lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
+        self._c_label_pen = QPen(QColor("#111") if lum > 150 else QColor("#fff"))
+        self._elided_cache = None
+
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
         if on_tv and hidden_in_fog(self):
             return
-        p.setRenderHint(QPainter.Antialiasing)
+        if not hasattr(self, "_c_base"):
+            self._refresh_paint_cache()
+        if not hasattr(self, "_r_full"):
+            self._refresh_geom_cache()
         w, h = self.w, self.h
-        base = QColor(BUILDING_KINDS.get(self.kind, "#888888"))
+        wt = p.worldTransform()
+        z = max(1e-6, math.hypot(wt.m11(), wt.m12()))
         p.setPen(Qt.NoPen)
-        draw_interior = self.has_player_inside and not (on_tv and hidden_in_fog(self))
-<<<<<<< HEAD
-=======
+
         vis = _vision()
-        local_vis = QPainterPath()
-        if vis.fog_on and not vis.visible.isEmpty():
-            local_vis = vis.visible.translated(-self.pos())
-        peering_in = (
-            (not self.has_player_inside)
-            and (not local_vis.isEmpty())
-            and local_vis.intersects(QRectF(2, 2, max(1.0, w - 4), max(1.0, h - 4)))
-        )
-        draw_interior = (self.has_player_inside or peering_in) and not (on_tv and hidden_in_fog(self))
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
-        if draw_interior:
-            floor_col = QColor("#3b2f26") if self.kind in ("House", "Inn", "Shop", "Barn") else QColor("#374151")
-            p.fillRect(QRectF(0, 0, w, h), floor_col)
+        local_vis = None
+        peering_in = False
+        # Only carve window-peeking roof clips on buildings that actually have generated interiors/windows!
+        if (not self.has_player_inside) and self.interior_done and vis.fog_on and not vis.visible_bbox.isEmpty():
+            # Ultra-fast AABB early-out rejects ~98% of buildings without touching QPainterPath!
+            if vis.visible_bbox.intersects(self.sceneBoundingRect()):
+                if abs(self.angle) > 1e-4:
+                    inv_tf, ok = self.sceneTransform().inverted()
+                    local_vis = inv_tf.map(vis.visible) if ok else vis.visible.translated(-self.pos())
+                else:
+                    local_vis = vis.visible.translated(-self.pos())
+                peering_in = local_vis.intersects(QRectF(2, 2, max(1.0, w - 4), max(1.0, h - 4)))
+
+        if self.has_player_inside or peering_in:
+            canon = self._KIND_COLOR_ALIASES.get(str(self.kind).lower(), self.kind)
+            floor_col = QColor("#3b2f26") if canon in ("House", "Inn", "Shop", "Barn") else QColor("#374151")
+            p.fillRect(self._r_full, floor_col)
             plank_pen = QPen(floor_col.darker(125), 1)
             plank_pen.setCosmetic(True)
             p.setPen(plank_pen)
@@ -514,56 +842,52 @@ class BuildingItem(Snappy, QGraphicsItem):
             while y_p < h:
                 p.drawLine(QLineF(0, y_p, w, y_p))
                 y_p += step_p
-<<<<<<< HEAD
-        else:
-=======
+
         if not self.has_player_inside:
-            p.save()
             if peering_in:
+                p.save()
                 roof_clip = QPainterPath()
-                roof_clip.addRect(QRectF(0, 0, w, h))
+                roof_clip.addRect(self._r_full)
                 p.setClipPath(roof_clip.subtracted(local_vis))
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
-            if w >= h:
-                p.fillRect(QRectF(0, 0, w, h / 2), base.lighter(115))
-                p.fillRect(QRectF(0, h / 2, w, h / 2), base.darker(115))
-                ridge = QLineF(8, h / 2, w - 8, h / 2)
-            else:
-                p.fillRect(QRectF(0, 0, w / 2, h), base.lighter(115))
-                p.fillRect(QRectF(w / 2, 0, w / 2, h), base.darker(115))
-                ridge = QLineF(w / 2, 8, w / 2, h - 8)
-            ridge_pen = QPen(base.darker(160), 1.5)
-            ridge_pen.setCosmetic(True)
-            p.setPen(ridge_pen)
-            p.drawLine(ridge)
-<<<<<<< HEAD
-=======
-            p.restore()
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
+            p.fillRect(self._r_half1, self._c_light)
+            p.fillRect(self._r_half2, self._c_dark)
+            if min(w, h) * z >= 10.0:
+                p.setPen(self._c_ridge_pen)
+                p.drawLine(self._ridge_line)
+            if peering_in:
+                p.restore()
+
+        _, _, wall_def, wall_sel, lbl_font, lbl_fm = _shared_pens()
         p.setBrush(Qt.NoBrush)
-        wall = QPen(QColor("#f59e0b") if self.isSelected() and not on_tv else QColor("#2b2b2b"), 3)
-        wall.setCosmetic(True)
-        p.setPen(wall)
-        p.drawRect(QRectF(0, 0, w, h))
-        if w >= 60:
+        p.setPen(wall_sel if (self.isSelected() and not on_tv) else wall_def)
+        p.drawRect(self._r_full)
+        if self._r_door is not None and w * z >= 18.0:
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#3a2a1a"))
-            p.drawRect(QRectF(w / 2 - 20, h - 6, 40, 12))
-        z = p.worldTransform().m11()
-        if self.label and w * z > 40:
-            lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
-            font = QFont()
-            font.setBold(True)
-            font.setPixelSize(13)
-            sw, sh = w * z, h * z
-            p.save()
-            p.translate(w / 2, h / 2)
-            p.scale(1 / z, 1 / z)
-            p.setFont(font)
-            p.setPen(QColor("#111") if lum > 150 else QColor("#fff"))
-            text = QFontMetricsF(font).elidedText(self.label, Qt.ElideRight, sw - 10)
-            p.drawText(QRectF(-sw / 2, -sh / 2, sw, sh), Qt.AlignCenter, text)
-            p.restore()
+            p.setBrush(_DOOR_NOTCH_BRUSH)
+            p.drawRect(self._r_door)
+
+        if self.label and min(w, h) * z > 24.0 and w * z > 36.0:
+            # Skip label rasterization during active fast pan/zoom drags; restores immediately when settled!
+            view_parent = widget.parent() if widget is not None else None
+            if not getattr(view_parent, "_is_navigating", False):
+                bucket = int(w * z / 6.0)
+                ec = self._elided_cache
+                if ec is None or ec[0] != bucket or ec[1] != self.label:
+                    elided = lbl_fm.elidedText(self.label, Qt.ElideRight, w * z - 8.0)
+                    self._elided_cache = (bucket, self.label, elided)
+                else:
+                    elided = ec[2]
+                sw = max(w, h) * z
+                p.save()
+                p.translate(w * 0.5, h * 0.5)
+                if abs(self.angle) > 1e-4:
+                    p.rotate(-self.angle)
+                inv_z = 1.0 / z
+                p.scale(inv_z, inv_z)
+                p.setFont(lbl_font)
+                p.setPen(self._c_label_pen)
+                p.drawText(QRectF(-sw * 0.5, -sw * 0.5, sw, sw), Qt.AlignCenter, elided)
+                p.restore()
 
 
 class TerrainItem(QGraphicsPathItem):
@@ -571,6 +895,7 @@ class TerrainItem(QGraphicsPathItem):
         super().__init__()
         self.pts, self.terrain, self.mode = [QPointF(p) for p in pts], terrain, mode
         self.width_ft = width_ft
+        self.floor = "1F"
         self.setZValue(-10)
         self.rebuild()
 
@@ -596,21 +921,27 @@ class TerrainItem(QGraphicsPathItem):
         self.setPath(path)
 
     def to_dict(self):
-        return {"type": "terrain", "terrain": self.terrain, "mode": self.mode, "width_ft": self.width_ft,
-                "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        d = {"type": "terrain", "terrain": self.terrain, "mode": self.mode, "width_ft": self.width_ft,
+             "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
 
 class PropItem(Snappy, QGraphicsItem):
     def __init__(self, kind, w, h, rot=0):
         super().__init__()
         self.kind, self.w, self.h, self.rot = kind, w, h, rot
+        self.floor = "1F"
+        self._brect = QRectF(-4, -4, w + 8, h + 8)
+        self._r_dst = QRectF(0, 0, w, h)
         self.setFlags(ENV_FLAGS)
         self.setZValue(4)
         self.setTransformOriginPoint(w / 2, h / 2)
         self.setRotation(rot)
 
     def boundingRect(self):
-        return QRectF(-4, -4, self.w + 8, self.h + 8)
+        return self._brect
 
     def shape(self):
         p = QPainterPath()
@@ -618,27 +949,31 @@ class PropItem(Snappy, QGraphicsItem):
         return p
 
     def to_dict(self):
-        return {"type": "prop", "kind": self.kind, "w": self.w, "h": self.h, "rot": self.rot,
-                "x": self.pos().x(), "y": self.pos().y()}
+        d = {"type": "prop", "kind": self.kind, "w": self.w, "h": self.h, "rot": self.rot,
+             "x": self.pos().x(), "y": self.pos().y()}
+        if getattr(self, "floor", "1F") != "1F":
+            d["floor"] = self.floor
+        return d
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
         if on_tv and hidden_in_fog(self):
             return
-        p.setRenderHint(QPainter.Antialiasing)
-        asset = get_prop_asset(self.kind)
-        if isinstance(asset, QSvgRenderer) and asset.isValid():
-            asset.render(p, QRectF(0, 0, self.w, self.h))
-        elif isinstance(asset, QPixmap) and not asset.isNull():
-            p.drawPixmap(QRectF(0, 0, self.w, self.h).toRect(), asset)
+        wt = p.worldTransform()
+        z = math.hypot(wt.m11(), wt.m12())
+        # LOD cull sub-pixel tiny props when zoomed far out
+        if max(self.w, self.h) * z < 3.5:
+            return
+        pm = get_prop_pixmap(self.kind)
+        if pm is not None and not pm.isNull():
+            p.drawPixmap(QRectF(0, 0, self.w, self.h), pm, QRectF(pm.rect()))
         else:
             p.setBrush(QColor("#888888"))
             p.setPen(QPen(QColor("#222222"), 2))
             p.drawRect(QRectF(0, 0, self.w, self.h))
         if self.isSelected() and not on_tv:
-            pen = QPen(QColor("#f59e0b"), 2, Qt.DashLine)
-            pen.setCosmetic(True)
-            p.setPen(pen)
+            sel_pen = _shared_pens()[0]
+            p.setPen(sel_pen)
             p.setBrush(Qt.NoBrush)
             p.drawRect(QRectF(0, 0, self.w, self.h))
 
@@ -735,20 +1070,30 @@ def item_from_dict(d):
             d.get("vision_mod", 0), d.get("statuses", []), d.get("aura_ft", 0),
             d.get("aura_color", "#3b82f6"), d.get("image_path", ""),
             d.get("ruleset", ""), d.get("category", ""),
-            d.get("profile_name", ""), d.get("profile", {})
+            d.get("profile_name", ""), d.get("profile", {}),
+            d.get("light_ft", 0), d.get("light_cone", 360),
+            d.get("facing", 0.0), d.get("light_color", "#fef08a"),
         )
     elif t == "building":
-        it = BuildingItem(d["kind"], d["w"], d["h"], d.get("label", ""), d.get("interior_done", False))
+        it = BuildingItem(d["kind"], d["w"], d["h"], d.get("label", ""), d.get("interior_done", False),
+                          d.get("zone", ""), d.get("angle", 0.0))
     elif t == "road":
         it = RoadItem([QPointF(x, y) for x, y in d["pts"]], d["style"],
                       d["width_ft"] if "width_ft" in d else d["width"] * 5)
     elif t == "fence":
-        it = FenceItem([QPointF(x, y) for x, y in d["pts"]], d["style"], d.get("width") or 1)
+        it = FenceItem([QPointF(x, y) for x, y in d["pts"]], d["style"], d.get("width") or 1,
+                       hp_max=d.get("hp_max", 0), hp_cur=d.get("hp_cur"))
     elif t == "doorwall":
         it = DoorWallItem([QPointF(x, y) for x, y in d["pts"]], kind=d.get("kind", "door"),
-                          is_open=d.get("is_open", False), is_door=d.get("is_door"))
+                          is_open=d.get("is_open", False), is_door=d.get("is_door"),
+                          hp_max=d.get("hp_max", 0), hp_cur=d.get("hp_cur"))
     elif t == "prop":
         it = PropItem(d["kind"], d["w"], d["h"], d.get("rot", 0))
+    elif t == "hazard":
+        it = HazardItem(d.get("kind", "fire"), d.get("size_sq"), d.get("label", ""), floor=d.get("floor", "1F"))
+    elif t == "pin":
+        it = PinItem(d.get("title", "Location Pin"), d.get("notes", ""), d.get("category", "Note"),
+                     d.get("color"), d.get("visible_to_players", False), floor=d.get("floor", "1F"))
     elif t == "reveal":
         it = RevealItem([QPointF(x, y) for x, y in d["pts"]], d["mode"], d["width_ft"])
     elif t == "terrain":
@@ -757,6 +1102,8 @@ def item_from_dict(d):
         it = UnderlayItem(d["path"], d["w"], d["h"], d.get("opacity", 1.0))
     else:
         it = StrokeItem([QPointF(x, y) for x, y in d["pts"]], d["color"], d["width"], d.get("fill", False))
+    if hasattr(it, "floor"):
+        it.floor = d.get("floor", "1F") or "1F"
     it.setPos(d["x"], d["y"])
     return it
 

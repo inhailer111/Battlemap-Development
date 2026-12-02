@@ -1,6 +1,41 @@
+# Virtual environments
 .venv/
 venv/
+env/
+
+# Python bytecode & caches
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging / build outputs
 dist/
 build/
+*.egg-info/
+*.spec
+
+# Source design notes & internal planning docs (not needed at runtime)
+Contagion Notes/
+TODO.md
+
+# Runtime-generated & user-local data (auto-created by the app on launch)
+characters/
+prefabs/
+maps/
+core/maps/
+core/assets/
+categories.json
+core/categories.json
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.log

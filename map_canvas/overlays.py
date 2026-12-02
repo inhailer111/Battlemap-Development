@@ -1,10 +1,11 @@
 import math
+import time
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF
 from PySide6.QtGui import (
     QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF, QUndoCommand,
 )
 from core.config import UNITS_PER_FT
-from core.math_utils import Snap, fmt_len, measure_distance_ft
+from core.math_utils import Snap, fmt_distance, fmt_len, measure_distance_ft
 
 # ----------------------------------------------------------------------------- pointer, ruler, AoE & whiteboard
 class Pointer:
@@ -34,6 +35,86 @@ class Chalk:
     width = 4
     strokes = []
     cur = None
+
+
+class Ping:
+    """Short-lived animated ripple pings synced across DM and Player screens."""
+    DURATION = 1.9
+    active = []  # list of dicts: {pos: QPointF, color: QColor, label: str, t0: float}
+
+
+def add_ping(pt, color="#38bdf8", label=""):
+    now = time.monotonic()
+    Ping.active[:] = [pg for pg in Ping.active if (now - pg["t0"]) < Ping.DURATION]
+    Ping.active.append({
+        "pos": QPointF(pt),
+        "color": QColor(color),
+        "label": str(label or ""),
+        "t0": now,
+    })
+
+
+def has_active_pings() -> bool:
+    if not Ping.active:
+        return False
+    now = time.monotonic()
+    Ping.active[:] = [pg for pg in Ping.active if (now - pg["t0"]) < Ping.DURATION]
+    return bool(Ping.active)
+
+
+def draw_pings(view, p):
+    if not Ping.active:
+        return
+    now = time.monotonic()
+    Ping.active[:] = [pg for pg in Ping.active if (now - pg["t0"]) < Ping.DURATION]
+    if not Ping.active:
+        return
+    z = view.transform().m11()
+    if z <= 0:
+        return
+    p.setRenderHint(QPainter.Antialiasing)
+    for pg in Ping.active:
+        age = (now - pg["t0"]) / Ping.DURATION
+        fade = max(0.0, 1.0 - age)
+        col = QColor(pg["color"])
+        p.save()
+        p.translate(pg["pos"])
+        p.scale(1.0 / z, 1.0 / z)
+
+        # Two expanding concentric rings + glowing core dot
+        for ring_i, delay in enumerate((0.0, 0.25)):
+            t = max(0.0, min(1.0, (age - delay) / max(0.01, 1.0 - delay)))
+            if age >= delay:
+                rad = 10.0 + t * 52.0
+                ring_col = QColor(col)
+                ring_col.setAlpha(int(225 * (1.0 - t) * (1.0 - t)))
+                p.setPen(QPen(ring_col, 3.0 if ring_i == 0 else 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(0, 0), rad, rad)
+
+        dot_col = QColor(col)
+        dot_col.setAlpha(int(240 * fade))
+        p.setPen(QPen(QColor(255, 255, 255, int(235 * fade)), 2.0))
+        p.setBrush(dot_col)
+        p.drawEllipse(QPointF(0, 0), 6.5, 6.5)
+
+        if pg["label"]:
+            font = QFont()
+            font.setBold(True)
+            font.setPixelSize(11)
+            p.setFont(font)
+            fm = QFontMetricsF(font)
+            tw = fm.horizontalAdvance(pg["label"]) + 12
+            box = QRectF(-tw / 2, -32, tw, 18)
+            bg = QColor(15, 23, 42, int(215 * fade))
+            bd = QColor(col)
+            bd.setAlpha(int(210 * fade))
+            p.setBrush(bg)
+            p.setPen(QPen(bd, 1.2))
+            p.drawRoundedRect(box, 5, 5)
+            p.setPen(QColor(248, 250, 252, int(245 * fade)))
+            p.drawText(box, Qt.AlignCenter, pg["label"])
+        p.restore()
 
 
 def seg_dist(p, a, b):
@@ -134,7 +215,10 @@ def draw_ruler_and_template(view, p):
 
         dist_ft = measure_distance_ft(a, b)
         sq = dist_ft / (Snap.step / UNITS_PER_FT)
-        label = f"{dist_ft:,.0f} ft  ({sq:.1f} sq)" if dist_ft < 2640 else fmt_len(dist_ft * UNITS_PER_FT)
+        if Snap.unit == "inches":
+            label = f"{fmt_distance(dist_ft)}  ({sq:.1f} sq)"
+        else:
+            label = f"{dist_ft:,.0f} ft  ({sq:.1f} sq)" if dist_ft < 2640 else fmt_len(dist_ft * UNITS_PER_FT)
         mid = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
         p.save()
         p.translate(mid)
@@ -288,5 +372,59 @@ class EditTokenCommand(QUndoCommand):
 
     def undo(self):
         self.item.set_props(self.old)
+
+
+class ToggleDoorCommand(QUndoCommand):
+    """Undoable door/window open-close toggle that refreshes Line-of-Sight automatically."""
+    def __init__(self, door_item, on_change=None):
+        kind_lbl = "Door" if getattr(door_item, "is_door", True) else "Window"
+        next_lbl = "Close" if getattr(door_item, "is_open", False) else "Open"
+        super().__init__(f"{next_lbl} {kind_lbl}")
+        self.item = door_item
+        self.old_open = bool(door_item.is_open)
+        self.new_open = not self.old_open
+        self.on_change = on_change
+
+    def _apply(self, val: bool):
+        self.item.is_open = val
+        self.item.update()
+        if callable(self.on_change):
+            self.on_change()
+
+    def redo(self):
+        self._apply(self.new_open)
+
+    def undo(self):
+        self._apply(self.old_open)
+
+
+class GenerateInteriorCommand(QUndoCommand):
+    """Undoable building interior generation: adds/removes generated walls, doors & furniture and restores building state."""
+    def __init__(self, scene, building, items, prev_done=False, on_change=None):
+        lbl = getattr(building, "label", "") or getattr(building, "kind", "Building")
+        super().__init__(f"Generate {lbl} Interior")
+        self.sc = scene
+        self.building = building
+        self.items = list(items)
+        self.prev_done = bool(prev_done)
+        self.on_change = on_change
+
+    def redo(self):
+        for it in self.items:
+            if it.scene() is None:
+                self.sc.addItem(it)
+        self.building.interior_done = True
+        self.building.update()
+        if callable(self.on_change):
+            self.on_change()
+
+    def undo(self):
+        for it in self.items:
+            if it.scene() is self.sc:
+                self.sc.removeItem(it)
+        self.building.interior_done = self.prev_done
+        self.building.update()
+        if callable(self.on_change):
+            self.on_change()
 
 

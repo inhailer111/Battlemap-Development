@@ -1,24 +1,26 @@
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF, QLineF
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QGraphicsView, QMainWindow, QMenu
+from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QFrame, QGraphicsView, QInputDialog, QMainWindow, QMenu
 from PySide6.QtSvg import QSvgRenderer
 from core.config import (
     CELL, UNITS_PER_FT, LEVELS, ZOOM_MIN, ZOOM_MAX, STATUS_COLORS,
-    STANDARD_BUILDING_FT, DARK_PEN, Zoom, fmt_len, worldgen,
+    STANDARD_BUILDING_FT, DARK_PEN, FLOOR_ORDER, Floors, FORTIFICATION_PRESETS,
+    HAZARD_PRESETS, LIGHT_PRESETS, Zoom, fmt_len, worldgen,
 )
 from core.math_utils import Snap, level_for_zoom, snap_point_to_grid
 from map_canvas.canvas_items import (
     TokenItem, BuildingItem, RoadItem, FenceItem, DoorWallItem,
     PropItem, TerrainItem, RevealItem, UnderlayItem, StrokeItem,
+    HazardItem, PinItem,
 )
 from map_canvas.vision import draw_overlay
 from map_canvas.world_assets import Atlas, PROP_UNITS, get_prop_asset, draw_world
 from map_canvas.overlays import (
     Pointer, Ruler, Template, Chalk,
     chalk_begin, chalk_move, chalk_end, draw_chalk,
-    draw_ruler_and_template, draw_pointer,
-    AddCommand, RemoveCommand, MoveCommand,
+    draw_ruler_and_template, draw_pointer, draw_pings,
+    AddCommand, RemoveCommand, MoveCommand, ToggleDoorCommand,
 )
 
 # ----------------------------------------------------------------------------- view
@@ -34,28 +36,51 @@ class MapView(QGraphicsView):
         self.prop_kind, self.prop_rot = "car", 0
         self.building_kind, self.building_mode, self.fence_style = "House", "Standard", "Wood"
         self.doorwall_kind = "door"
+        self.doorwall_open = False
+        self.hazard_kind = "fire"
+        self.hazard_size_sq = 2
+        self.prefab_rot = 0
+        self.active_prefab = None
+        self._hover_scene_pt = None
         self.erase_filter = "all"
         self._pan = self._pan_btn = None
         self._space = False
         self._cur = self._start = self._end = None
         self._erased, self._press_pos = [], {}
         self._calibrating_underlay = None
+        self._is_navigating = False
+        self._nav_settle_timer = QTimer(self)
+        self._nav_settle_timer.setSingleShot(True)
+        self._nav_settle_timer.setInterval(110)
+        self._nav_settle_timer.timeout.connect(self._on_dm_nav_settled)
         self.setFrameShape(QFrame.NoFrame)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setOptimizationFlags(
+            QGraphicsView.DontSavePainterState | QGraphicsView.DontAdjustForAntialiasing
+        )
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
         self.setMouseTracking(True)
         self.set_tool("select")
-<<<<<<< HEAD
-=======
+
+    def _begin_dm_fast_nav(self):
+        if not self._is_navigating:
+            self._is_navigating = True
+            self.setRenderHint(QPainter.Antialiasing, False)
+        self._nav_settle_timer.start()
+
+    def _on_dm_nav_settled(self):
+        self._is_navigating = False
+        self.setRenderHint(QPainter.Antialiasing, True)
+        self.viewport().update()
+
     def delete_selected(self):
         items = [i for i in self.scene().selectedItems() if not getattr(i, "locked", False)]
         if items:
             self.undo.push(RemoveCommand(self.scene(), items))
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
 
     def set_tool(self, t):
         self.tool = t
@@ -109,6 +134,9 @@ class MapView(QGraphicsView):
     def zoom(self, factor, center=False):
         cur = self.transform().m11()
         f = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor)) / cur
+        if abs(f - 1.0) < 1e-6:
+            return
+        self._begin_dm_fast_nav()
         if center:
             self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
         self.scale(f, f)
@@ -161,6 +189,162 @@ class MapView(QGraphicsView):
                        f"{fmt_len(abs(self._end.y() - self._start.y()))}")
         self.main.statusBar().showMessage(msg)
 
+    def _draw_macro_world_overlay(self, painter: QPainter) -> None:
+        """Draw zoomed-out county labels, highways, rivers, and collision-free city/town labels."""
+        scale = self.transform().m11()
+        if scale >= 0.08:
+            return
+
+        w = getattr(Atlas.current, "world", None) or Atlas.current
+        if w is None:
+            return
+
+        draw_macro_lines = scale < 0.015
+        towns_src = []
+        for s in getattr(w, "cities", []):
+            towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "city"})
+        if scale >= 0.00018:
+            for s in getattr(w, "towns", []):
+                towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "town"})
+        if scale >= 0.0008:
+            for s in getattr(w, "villages", []):
+                towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "village"})
+
+        counties = getattr(w, "counties", []) if scale < 0.0045 else []
+        roads_src = []
+        rivers_src = []
+        if draw_macro_lines:
+            for road in getattr(w, "highways", []):
+                pts = road.get("pts", []) if isinstance(road, dict) else []
+                if len(pts) >= 2:
+                    roads_src.append([(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in pts])
+            for riv in getattr(w, "rivers", []):
+                pts = riv.get("pts", []) if isinstance(riv, dict) else []
+                if len(pts) >= 2:
+                    rivers_src.append([(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in pts])
+
+        if not (towns_src or roads_src or rivers_src or counties):
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 1. Macro highways (only when zoomed out past town detail threshold)
+        for pts in roads_src:
+            path = QPainterPath(QPointF(pts[0][0], pts[0][1]))
+            for px, py in pts[1:]:
+                path.lineTo(px, py)
+
+            border_pen = QPen(QColor("#1e2026"), 4.2)
+            border_pen.setCosmetic(True)
+            border_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            border_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(border_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+
+            core_pen = QPen(QColor("#64748b"), 2.0)
+            core_pen.setCosmetic(True)
+            core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            core_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(core_pen)
+            painter.drawPath(path)
+
+        # 2. Macro rivers
+        if rivers_src:
+            river_pen = QPen(QColor("#2576c4"), 2.2)
+            river_pen.setCosmetic(True)
+            river_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(river_pen)
+            for pts in rivers_src:
+                rpath = QPainterPath(QPointF(pts[0][0], pts[0][1]))
+                for px, py in pts[1:]:
+                    rpath.lineTo(px, py)
+                painter.drawPath(rpath)
+
+        painter.resetTransform()
+        vp_rect = self.viewport().rect().adjusted(-140, -50, 140, 50)
+
+        # 3. County watermarks + style subtitle on state-scale views
+        if counties:
+            c_font = QFont("Sans Serif", 10, QFont.Weight.Bold)
+            s_font = QFont("Sans Serif", 8)
+            style_labels = getattr(worldgen, "COUNTY_STYLE_LABELS", {}).get(getattr(w, "genre", "Contagion"), {})
+            for county in counties:
+                sp = self.mapFromScene(QPointF(county.x * UNITS_PER_FT, county.y * UNITS_PER_FT))
+                cx, cy = float(sp.x()), float(sp.y())
+                if not vp_rect.contains(int(cx), int(cy)):
+                    continue
+                cname = county.name.upper()
+                sub = style_labels.get(county.style, county.style.title())
+                painter.setFont(c_font)
+                fm_c = QFontMetrics(c_font)
+                cw = fm_c.horizontalAdvance(cname)
+                ch = fm_c.height()
+                # Soft drop-shadow + translucent county header
+                painter.setPen(QColor(10, 14, 22, 190))
+                painter.drawText(QPointF(cx - cw * 0.5 + 1, cy - 2 + 1), cname)
+                col = QColor(county.color).lighter(140)
+                col.setAlpha(215)
+                painter.setPen(col)
+                painter.drawText(QPointF(cx - cw * 0.5, cy - 2), cname)
+
+                painter.setFont(s_font)
+                fm_s = QFontMetrics(s_font)
+                sw = fm_s.horizontalAdvance(sub)
+                painter.setPen(QColor(10, 14, 22, 180))
+                painter.drawText(QPointF(cx - sw * 0.5 + 1, cy + ch - 4 + 1), sub)
+                painter.setPen(QColor(226, 232, 240, 185))
+                painter.drawText(QPointF(cx - sw * 0.5, cy + ch - 4), sub)
+
+        # 4. Screen-space town pins & readable pill-backed collision-free labels
+        font = QFont("Sans Serif", 9, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        placed_rects = []
+        offsets = [
+            (10, -14),
+            (10, 8),
+            (-6, -24),
+            (-6, 16),
+        ]
+
+        for t in towns_src:
+            sp = self.mapFromScene(QPointF(t["x"], t["y"]))
+            cx, cy = float(sp.x()), float(sp.y())
+            if not vp_rect.contains(int(cx), int(cy)):
+                continue
+            pin_r = 6.0 if t.get("kind") == "city" else 4.4
+
+            if draw_macro_lines:
+                painter.setPen(QPen(QColor("#f8fafc"), 1.6))
+                painter.setBrush(QColor("#2563eb") if t.get("kind") == "city" else QColor("#334155"))
+                painter.drawEllipse(QPointF(cx, cy), pin_r, pin_r)
+
+            name = str(t.get("name", "Town"))
+            tw = fm.horizontalAdvance(name)
+            th = fm.height()
+            pad_x, pad_y = 6.0, 2.0
+
+            chosen = None
+            for ox, oy in offsets:
+                cand = QRectF(cx + ox, cy + oy - th, tw + pad_x * 2, th + pad_y * 2)
+                if not any(cand.intersects(r.adjusted(-3, -2, 3, 2)) for r in placed_rects):
+                    chosen = cand
+                    break
+            if chosen is None:
+                continue
+            placed_rects.append(chosen)
+
+            painter.setBrush(QColor(15, 20, 30, 215))
+            border_col = QColor(96, 165, 250, 190) if t.get("kind") == "city" else QColor(148, 163, 184, 150)
+            painter.setPen(QPen(border_col, 1.0))
+            painter.drawRoundedRect(chosen, 4.0, 4.0)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(chosen, Qt.AlignmentFlag.AlignCenter, name)
+
+        painter.restore()
+
     def drawBackground(self, p, rect):
         p.fillRect(rect, QColor("#1e2127") if self.dark else QColor("#f5f0e6"))
         if Atlas.current is not None:
@@ -180,16 +364,31 @@ class MapView(QGraphicsView):
         l, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
 
         if Snap.grid_type == "square":
+            is_nav = bool(getattr(self, "_is_navigating", False))
+            # Axis-aligned straight grid lines render ~4x faster and crisper with AA disabled!
+            was_aa = bool(p.renderHints() & QPainter.Antialiasing)
+            if was_aa:
+                p.setRenderHint(QPainter.Antialiasing, False)
             minor_lines, major_lines = [], []
+            draw_minor = (step >= 10) and not is_nav
             for i in range(math.floor(l / g), math.ceil(r / g) + 1):
-                (major_lines if i % 5 == 0 else minor_lines).append(QLineF(i * g, t, i * g, b))
+                if i % 5 == 0:
+                    major_lines.append(QLineF(i * g, t, i * g, b))
+                elif draw_minor:
+                    minor_lines.append(QLineF(i * g, t, i * g, b))
             for j in range(math.floor(t / g), math.ceil(b / g) + 1):
-                (major_lines if j % 5 == 0 else minor_lines).append(QLineF(l, j * g, r, j * g))
-            if step >= 10:
+                if j % 5 == 0:
+                    major_lines.append(QLineF(l, j * g, r, j * g))
+                elif draw_minor:
+                    minor_lines.append(QLineF(l, j * g, r, j * g))
+            if minor_lines:
                 p.setPen(QPen(minor, 0))
                 p.drawLines(minor_lines)
-            p.setPen(QPen(major, 0))
-            p.drawLines(major_lines)
+            if major_lines:
+                p.setPen(QPen(major, 0))
+                p.drawLines(major_lines)
+            if was_aa:
+                p.setRenderHint(QPainter.Antialiasing, True)
         elif Snap.grid_type in ("hex_pointy", "hex_flat"):
             if step < 10:
                 return
@@ -232,6 +431,21 @@ class MapView(QGraphicsView):
         draw_overlay(self, p, rect, False)
         draw_chalk(self, p)
         draw_ruler_and_template(self, p)
+        draw_pings(self, p)
+        if self.tool == "prefab" and self.active_prefab and self._hover_scene_pt is not None:
+            pt = self.snap_pt(self._hover_scene_pt)
+            pw = float(self.active_prefab.get("width", CELL * 4))
+            ph = float(self.active_prefab.get("height", CELL * 4))
+            p.save()
+            p.translate(pt)
+            p.rotate(self.prefab_rot)
+            pen = QPen(QColor("#38bdf8"), 2.0, Qt.DashLine)
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            p.setBrush(QColor(56, 189, 248, 36))
+            p.drawRect(QRectF(-pw / 2.0, -ph / 2.0, pw, ph))
+            p.restore()
+        self._draw_macro_world_overlay(p)
 
     def leaveEvent(self, e):
         super().leaveEvent(e)
@@ -256,6 +470,11 @@ class MapView(QGraphicsView):
             self._space = True
             self.refresh_cursor()
             return
+        if e.key() in (Qt.Key_Q, Qt.Key_E):
+            delta = -15.0 if e.key() == Qt.Key_Q else 15.0
+            if self.main.rotate_selected_tokens_light(delta):
+                e.accept()
+                return
         super().keyPressEvent(e)
 
     def keyReleaseEvent(self, e):
@@ -265,8 +484,73 @@ class MapView(QGraphicsView):
             return
         super().keyReleaseEvent(e)
 
+    def _add_floor_submenu(self, menu, items):
+        sub_f = menu.addMenu("Move to Floor")
+        cur_f = getattr(items[0], "floor", "1F") if len(items) == 1 else None
+        for flr in FLOOR_ORDER:
+            act = sub_f.addAction(flr)
+            if cur_f is not None:
+                act.setCheckable(True)
+                act.setChecked(flr == cur_f)
+            act.triggered.connect(lambda _=False, f=flr, its=list(items): self.main.move_items_to_floor(its, f))
+
+    def _add_structural_hp_menu(self, menu, item):
+        sub_hp = menu.addMenu("Structural HP / Fortify")
+        for label, hp_val in FORTIFICATION_PRESETS:
+            sub_hp.addAction(label, lambda _=False, h=hp_val, it=item: self.main.fortify_structure(it, h))
+        sub_hp.addSeparator()
+        sub_hp.addAction("Custom Max HP...", lambda _=False, it=item: self._prompt_custom_hp(it))
+        if item.hp_max > 0:
+            sub_hp.addAction("Clear Structural HP", lambda _=False, it=item: self.main.fortify_structure(it, 0))
+            sub_dmg = menu.addMenu(f"Damage Structure ({item.hp_cur}/{item.hp_max} HP)")
+            for amt in (1, 2, 3, 5, 8):
+                sub_dmg.addAction(f"-{amt} HP", lambda _=False, a=amt, it=item: self.main.damage_structure(it, a))
+            sub_dmg.addSeparator()
+            sub_dmg.addAction("Custom Damage...", lambda _=False, it=item: self._prompt_damage_structure(it))
+            menu.addAction("Repair Structure (Full HP)", lambda _=False, it=item: self.main.repair_structure(it))
+
+    def _prompt_custom_hp(self, item):
+        val, ok = QInputDialog.getInt(self, "Structural Max HP", "Set Max HP (0 to clear):", item.hp_max or 15, 0, 500)
+        if ok:
+            self.main.fortify_structure(item, val)
+
+    def _prompt_damage_structure(self, item):
+        val, ok = QInputDialog.getInt(self, "Damage Structure", "Damage amount:", 5, 1, 500)
+        if ok:
+            self.main.damage_structure(item, val)
+
     def contextMenuEvent(self, e):
         it = self.itemAt(e.pos())
+        sel = [x for x in self.scene().selectedItems() if hasattr(x, "to_dict")]
+        if isinstance(it, PinItem):
+            menu = QMenu(self)
+            menu.addAction("Edit Pin && DM Notes...", lambda: self.main.edit_pin(it))
+            vis_lbl = "Hide from Player Screen (DM-Only)" if it.visible_to_players else "Show Pin && Title on Player Screen"
+            menu.addAction(vis_lbl, lambda: self.main.toggle_pin_visibility(it))
+            self._add_floor_submenu(menu, [it])
+            menu.addSeparator()
+            menu.addAction("Delete Pin", lambda: self.main.delete_items([it]))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
+            e.accept()
+            return
+        if isinstance(it, HazardItem):
+            menu = QMenu(self)
+            def _resize_haz():
+                val, ok = QInputDialog.getInt(self, "Hazard Size", "Size (squares):", it.size_sq, 1, 30)
+                if ok:
+                    it.prepareGeometryChange()
+                    it.size_sq = val
+                    it.update()
+                    self.main.refresh_views()
+            menu.addAction("Resize Hazard...", _resize_haz)
+            self._add_floor_submenu(menu, [it])
+            menu.addSeparator()
+            menu.addAction("Delete Hazard", lambda: self.undo.push(RemoveCommand(self.scene(), [it])))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
+            e.accept()
+            return
         if isinstance(it, TokenItem):
             menu = QMenu(self)
             menu.addAction("Edit Token...", lambda: self.main.edit_token(it))
@@ -276,30 +560,92 @@ class MapView(QGraphicsView):
                 act.setCheckable(True)
                 act.setChecked(sname in it.statuses)
                 act.triggered.connect(lambda checked, s=sname, tok=it: self.main.toggle_token_status(tok, s, checked))
+            sub_l = menu.addMenu("Light / Flashlight")
+            for lbl, lft, lcone, lcol in LIGHT_PRESETS:
+                sub_l.addAction(
+                    lbl,
+                    lambda _=False, tok=it, rf=lft, rc=lcone, col=lcol: self.main.set_token_light(tok, rf, rc, col),
+                )
+            sub_l.addSeparator()
+            click_sp = self.mapToScene(e.pos())
+            sub_l.addAction("Aim Light Toward Cursor", lambda tok=it, pt=click_sp: self.main.aim_token_light_at(tok, pt))
+            if hasattr(self.main, "combat_dock"):
+                menu.addAction("Add to Combat Tracker", lambda tok=it: (self.main.combat_dock.add_tokens([tok]), self.main.combat_dock.raise_()))
+            self._add_floor_submenu(menu, [it])
+            if len(sel) >= 1:
+                menu.addAction("Save Selection as Prefab...", self.main.save_selection_as_prefab)
             menu.addSeparator()
             menu.addAction("Delete Token", lambda: self.undo.push(RemoveCommand(self.scene(), [it])))
             menu.exec(e.globalPos())
-<<<<<<< HEAD
-=======
             self._clear_sticky_pan()
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
             e.accept()
             return
         if isinstance(it, BuildingItem):
             menu = QMenu(self)
             menu.addAction("Edit Building...", lambda: self.main.edit_building(it))
             menu.addAction("Generate Interior Furniture", lambda: self.main.populate_building_interior(it, force=True))
+            self._add_floor_submenu(menu, [it])
+            if hasattr(self.main, "contagion_gm_dock"):
+                gm = self.main.contagion_gm_dock
+                matched = gm.zone_for_building(it)
+                menu.addSeparator()
+                menu.addAction(
+                    f"Generate Loot Table ({matched})",
+                    lambda: gm.scavenge_building(it, show_dialog=True),
+                )
+                sub_loot = menu.addMenu("Generate Loot Table (Choose Zone)")
+                for zname in gm.scavenge_zones():
+                    sub_loot.addAction(
+                        zname,
+                        lambda _=False, zn=zname: gm.scavenge_building(it, zone_override=zn, show_dialog=True),
+                    )
+                menu.addAction(
+                    "Roll Breach / Entry Hazard (d20)",
+                    lambda: gm.roll_simple_table("location_breaches", f"Breach ({it.label or it.kind})", show_dialog=True),
+                )
             menu.addSeparator()
+            if len(sel) >= 1:
+                menu.addAction("Save Selection as Prefab...", self.main.save_selection_as_prefab)
             menu.addAction("Delete Building", lambda: self.undo.push(RemoveCommand(self.scene(), [it])))
             menu.exec(e.globalPos())
+            self._clear_sticky_pan()
             e.accept()
             return
-        if isinstance(it, DoorWallItem) and it.interactive:
-            it.toggle()
-            self.main.schedule_vision()
-            kind_lbl = "Door" if it.is_door else "Window"
-            state_lbl = "Open" if it.is_open else "Closed"
-            self.main.statusBar().showMessage(f"{kind_lbl}: {state_lbl}")
+        if isinstance(it, DoorWallItem):
+            menu = QMenu(self)
+            if it.interactive:
+                lbl = "Close" if it.is_open else "Open"
+                kind_lbl = "Door" if it.is_door else "Window"
+                menu.addAction(
+                    f"{lbl} {kind_lbl}",
+                    lambda dw=it: self.undo.push(ToggleDoorCommand(dw, on_change=self.main.schedule_vision)),
+                )
+            self._add_structural_hp_menu(menu, it)
+            self._add_floor_submenu(menu, [it])
+            menu.addSeparator()
+            menu.addAction("Delete", lambda: self.undo.push(RemoveCommand(self.scene(), [it])))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
+            e.accept()
+            return
+        if isinstance(it, FenceItem):
+            menu = QMenu(self)
+            self._add_structural_hp_menu(menu, it)
+            self._add_floor_submenu(menu, [it])
+            menu.addSeparator()
+            menu.addAction("Delete Fence", lambda: self.undo.push(RemoveCommand(self.scene(), [it])))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
+            e.accept()
+            return
+        if sel:
+            menu = QMenu(self)
+            menu.addAction("Save Selection as Prefab...", self.main.save_selection_as_prefab)
+            self._add_floor_submenu(menu, sel)
+            menu.addSeparator()
+            menu.addAction("Drop Map Pin Here...", lambda: self.main.create_pin_at(self.mapToScene(e.pos())))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
             e.accept()
             return
         super().contextMenuEvent(e)
@@ -307,9 +653,12 @@ class MapView(QGraphicsView):
     def mouseDoubleClickEvent(self, e):
         if self.tool == "select":
             it = self.itemAt(e.position().toPoint())
+            if isinstance(it, PinItem):
+                self.main.edit_pin(it)
+                e.accept()
+                return
             if isinstance(it, DoorWallItem) and it.interactive:
-                it.toggle()
-                self.main.schedule_vision()
+                self.undo.push(ToggleDoorCommand(it, on_change=self.main.schedule_vision))
                 e.accept()
                 return
             if isinstance(it, (TokenItem, BuildingItem)):
@@ -380,14 +729,17 @@ class MapView(QGraphicsView):
         elif t == "doorwall":
             it = self.itemAt(pos)
             if isinstance(it, DoorWallItem) and it.interactive:
-                it.toggle()
-                self.main.schedule_vision()
+                self.undo.push(ToggleDoorCommand(it, on_change=self.main.schedule_vision))
                 kind_lbl = "Door" if it.is_door else "Window"
                 state_lbl = "Open" if it.is_open else "Closed"
                 self.main.statusBar().showMessage(f"{kind_lbl}: {state_lbl}")
                 return
             self._start = self._end = self.snap_pt(sp)
-            self._cur = DoorWallItem([self._start, self._end], kind=self.doorwall_kind, is_open=False)
+            self._cur = DoorWallItem(
+                [self._start, self._end],
+                kind=self.doorwall_kind,
+                is_open=getattr(self, "doorwall_open", False),
+            )
             self.scene().addItem(self._cur)
         elif t == "building":
             self._start = sp
@@ -425,8 +777,18 @@ class MapView(QGraphicsView):
                     pw, ph = 100, 100
             c = self.snap_pt(sp)
             prop = PropItem(self.prop_kind, pw, ph, self.prop_rot)
+            prop.floor = Floors.active
             prop.setPos(c.x() - pw / 2, c.y() - ph / 2)
             self.undo.push(AddCommand(self.scene(), [prop], "Place prop"))
+        elif t == "pin":
+            self.main.create_pin_at(sp)
+        elif t == "hazard":
+            c = self.snap_pt(sp)
+            haz = HazardItem(self.hazard_kind, self.hazard_size_sq, floor=Floors.active)
+            haz.setPos(c)
+            self.undo.push(AddCommand(self.scene(), [haz], f"Place {haz.label}"))
+        elif t == "prefab":
+            self.main.stamp_active_prefab_at(self.snap_pt(sp))
         elif t == "chalk":
             chalk_begin(sp, self.transform().m11())
             self.main.refresh_views()
@@ -439,12 +801,9 @@ class MapView(QGraphicsView):
     def mouseMoveEvent(self, e):
         pos = e.position().toPoint()
         if self._pan is not None:
-<<<<<<< HEAD
-=======
             if not (e.buttons() & (Qt.MiddleButton | Qt.RightButton)) and not self._space:
                 self._clear_sticky_pan()
                 return
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
             d = pos - self._pan
             self._pan = pos
             h, v = self.horizontalScrollBar(), self.verticalScrollBar()
@@ -452,6 +811,9 @@ class MapView(QGraphicsView):
             v.setValue(v.value() - d.y())
             return
         sp = self.mapToScene(pos)
+        self._hover_scene_pt = sp
+        if self.tool == "prefab" and self.active_prefab:
+            self.viewport().update()
         if Pointer.laser:
             Pointer.dm = sp
             self.main.update_player_pointer()
@@ -544,7 +906,7 @@ class MapView(QGraphicsView):
                 underlay.h *= scale_factor
                 underlay.setPos(0, 0)
                 underlay.update()
-                self.statusBar().showMessage("Grid calibrated to 5 ft squares!")
+                self.main.statusBar().showMessage("Grid calibrated to 5 ft squares!")
             return
 
         t = self.tool
@@ -570,14 +932,15 @@ class MapView(QGraphicsView):
             if t == "building" and (item.w < 4 or item.h < 4):
                 keep = False
             if keep:
+                if hasattr(item, "floor"):
+                    item.floor = Floors.active
                 self.undo.push(AddCommand(self.scene(), [item], "Draw"))
         elif t == "chalk":
             chalk_end()
         elif t == "eraser" and self._erased:
             self.undo.push(RemoveCommand(self.scene(), self._erased))
             self._erased = []
-<<<<<<< HEAD
-=======
+
     def _clear_sticky_pan(self):
         self._pan = None
         self._pan_btn = None
@@ -589,57 +952,119 @@ class MapView(QGraphicsView):
     def focusOutEvent(self, e):
         self._clear_sticky_pan()
         super().focusOutEvent(e)
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
 
     def erase_at(self, sp):
         r = 10 / self.transform().m11()
         big_done = False
         for it in self.scene().items(QRectF(sp.x() - r, sp.y() - r, 2 * r, 2 * r), Qt.IntersectsItemShape):
+            if getattr(it, "floor", "1F") != Floors.active:
+                continue
             if self.erase_filter == "drawings":
                 if isinstance(it, (StrokeItem, RevealItem)):
                     self.scene().removeItem(it)
                     self._erased.append(it)
                 continue
             big = isinstance(it, (RoadItem, BuildingItem, TerrainItem))
-            if isinstance(it, (StrokeItem, FenceItem, DoorWallItem, PropItem, RevealItem)) or (big and not big_done):
+            if isinstance(it, (StrokeItem, FenceItem, DoorWallItem, PropItem, RevealItem, HazardItem)) or (big and not big_done):
                 big_done = big_done or big
                 self.scene().removeItem(it)
                 self._erased.append(it)
 
     def place_token(self, sp):
         toks = self.main.make_tokens(sp)
+        for tk in toks:
+            tk.floor = Floors.active
         self.undo.push(AddCommand(self.scene(), toks, "Place tokens" if len(toks) > 1 else "Place token"))
 
-    def delete_selected(self):
-        items = self.scene().selectedItems()
-        if items:
-            self.undo.push(RemoveCommand(self.scene(), items))
-
-<<<<<<< HEAD
 
 # ----------------------------------------------------------------------------- player screen
-=======
-# ----------------------------------------------------------------------------- player screen
-
-
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
 class PlayerView(QGraphicsView):
     def __init__(self, scene, main):
         super().__init__(scene)
         self.main = main
         self.viewport().setProperty("player_view", True)
-        self.viewport().setCursor(Qt.CrossCursor)
+        self.viewport().setCursor(Qt.OpenHandCursor)
         self.viewport().setMouseTracking(True)
         self.setFrameShape(QFrame.NoFrame)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setOptimizationFlags(
+            QGraphicsView.DontSavePainterState | QGraphicsView.DontAdjustForAntialiasing
+        )
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
         self.setInteractive(False)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.player_tool = "pan"  # "pan", "ruler", "ping"
         self._pan = None
         self._draw = False
+        self._measuring = False
+        self._is_navigating = False
+        self._hold_pos = None
+        self._hold_scene_pt = None
+
+        # Debounce heavy sync/detail/antialias restore after panning or zooming so 60 FPS stays silky smooth
+        self._nav_settle_timer = QTimer(self)
+        self._nav_settle_timer.setSingleShot(True)
+        self._nav_settle_timer.setInterval(110)
+        self._nav_settle_timer.timeout.connect(self._on_nav_settled)
+
+        self._nav_sync_timer = QTimer(self)
+        self._nav_sync_timer.setSingleShot(True)
+        self._nav_sync_timer.setInterval(55)
+        self._nav_sync_timer.timeout.connect(self._emit_navigated)
+
+        # Press-and-hold timer for quick Map Pings even in Pan mode
+        self._ping_hold_timer = QTimer(self)
+        self._ping_hold_timer.setSingleShot(True)
+        self._ping_hold_timer.setInterval(300)
+        self._ping_hold_timer.timeout.connect(self._trigger_hold_ping)
+
+    def set_player_tool(self, tool: str):
+        self.player_tool = tool if tool in ("pan", "ruler", "ping") else "pan"
+        if self.player_tool != "ruler" and self._measuring:
+            self._measuring = False
+            Ruler.active = False
+            self.main.refresh_views()
+        cur = Qt.OpenHandCursor if self.player_tool == "pan" else Qt.CrossCursor
+        self.viewport().setCursor(cur)
+
+    def _begin_fast_nav(self):
+        if not self._is_navigating:
+            self._is_navigating = True
+            self.setRenderHint(QPainter.Antialiasing, False)
+        self._nav_settle_timer.start()
+        if not self._nav_sync_timer.isActive():
+            self._nav_sync_timer.start()
+
+    def _emit_navigated(self):
+        Zoom.tv = self.transform().m11()
+        self.main.player_navigated()
+
+    def _on_nav_settled(self):
+        self._is_navigating = False
+        self.setRenderHint(QPainter.Antialiasing, True)
+        Zoom.tv = self.transform().m11()
+        self.main.refresh_token_geometry()
+        self.main.player_navigated()
+        self.viewport().update()
+
+    def _trigger_hold_ping(self):
+        if self._hold_scene_pt is not None and self._pan is not None:
+            pt = self._hold_scene_pt
+            self._pan = None
+            self._hold_pos = None
+            self._hold_scene_pt = None
+            self.viewport().setCursor(Qt.OpenHandCursor)
+            self._drop_ping(pt)
+
+    def _drop_ping(self, scene_pt):
+        lbl = ""
+        pw = getattr(self.main, "player_win", None)
+        if pw is not None and hasattr(pw, "active_player_label"):
+            lbl = pw.active_player_label()
+        self.main.trigger_ping(scene_pt, color="#38bdf8", label=lbl or "Ping")
 
     @property
     def dark(self):
@@ -656,7 +1081,10 @@ class PlayerView(QGraphicsView):
         draw_overlay(self, p, rect, True)
         draw_chalk(self, p)
         draw_ruler_and_template(self, p)
+        draw_pings(self, p)
         draw_pointer(self, p)
+        if self.transform().m11() < 0.08:
+            MapView._draw_macro_world_overlay(self, p)
 
     def show_rect(self, rect):
         vp = self.viewport()
@@ -672,91 +1100,104 @@ class PlayerView(QGraphicsView):
     def zoom_by(self, factor, center=False):
         cur = self.transform().m11()
         f = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor)) / cur
+        if abs(f - 1.0) < 1e-6:
+            return
+        self._begin_fast_nav()
         if center:
             self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
         self.scale(f, f)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         Zoom.tv = self.transform().m11()
-        self.main.refresh_token_geometry()
-        self.main.player_navigated()
 
     def nudge(self, dx, dy):
+        self._begin_fast_nav()
         h, v = self.horizontalScrollBar(), self.verticalScrollBar()
         h.setValue(h.value() + dx)
         v.setValue(v.value() + dy)
-        self.main.player_navigated()
 
     def wheelEvent(self, e):
-        self.zoom_by(1.3 if e.angleDelta().y() > 0 else 1 / 1.3)
+        dy = e.angleDelta().y()
+        if dy == 0:
+            return
+        self.zoom_by(1.22 if dy > 0 else 1 / 1.22)
         e.accept()
 
     def mousePressEvent(self, e):
         pos = e.position().toPoint()
+        sp = self.mapToScene(pos)
         if e.button() == Qt.LeftButton and self.main.view.tool == "chalk":
             self._draw = True
-            chalk_begin(self.mapToScene(pos), self.transform().m11())
+            chalk_begin(sp, self.transform().m11())
+            self.main.refresh_views()
+        elif e.button() == Qt.LeftButton and (self.player_tool == "ping" or bool(e.modifiers() & Qt.ShiftModifier)):
+            self._drop_ping(sp)
+        elif e.button() == Qt.LeftButton and self.player_tool == "ruler":
+            self._measuring = True
+            Ruler.active = True
+            Ruler.start = snap_point_to_grid(sp) if Snap.on else sp
+            Ruler.end = Ruler.start
             self.main.refresh_views()
         else:
             self._pan = pos
+            self._hold_pos = pos
+            self._hold_scene_pt = sp
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+            if e.button() == Qt.LeftButton and self.player_tool == "pan":
+                self._ping_hold_timer.start()
         e.accept()
 
     def mouseMoveEvent(self, e):
         pos = e.position().toPoint()
-        Pointer.tv = self.mapToScene(pos)
+        sp = self.mapToScene(pos)
         if self._draw:
-            chalk_move(Pointer.tv, self.transform().m11())
+            Pointer.tv = sp
+            chalk_move(sp, self.transform().m11())
+            self.main.refresh_views()
+        elif self._measuring:
+            Ruler.end = snap_point_to_grid(sp) if Snap.on else sp
             self.main.refresh_views()
         elif self._pan is not None:
             d = pos - self._pan
-            self._pan = pos
-            h, v = self.horizontalScrollBar(), self.verticalScrollBar()
-            h.setValue(h.value() - d.x())
-            v.setValue(v.value() - d.y())
-            self.main.player_navigated()
-        self.viewport().update()
+            if self._hold_pos is not None and (pos - self._hold_pos).manhattanLength() > 6:
+                self._ping_hold_timer.stop()
+                self._hold_pos = None
+            if d.x() != 0 or d.y() != 0:
+                self._pan = pos
+                self._begin_fast_nav()
+                h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+                h.setValue(h.value() - d.x())
+                v.setValue(v.value() - d.y())
+        elif Pointer.laser:
+            Pointer.tv = sp
+            self.viewport().update()
+        else:
+            if Pointer.tv is not None:
+                Pointer.tv = None
+                self.viewport().update()
 
     def mouseReleaseEvent(self, e):
+        self._ping_hold_timer.stop()
+        self._hold_pos = None
+        self._hold_scene_pt = None
         if self._draw:
             chalk_end()
             self._draw = False
-        self._pan = None
+        if self._measuring:
+            self._measuring = False
+            Ruler.active = False
+            self.main.refresh_views()
+        if self._pan is not None:
+            self._pan = None
+            cur = Qt.OpenHandCursor if self.player_tool == "pan" else Qt.CrossCursor
+            self.viewport().setCursor(cur)
 
     def leaveEvent(self, e):
-        Pointer.tv = None
-        self.viewport().update()
+        self._ping_hold_timer.stop()
+        if Pointer.tv is not None:
+            Pointer.tv = None
+            self.viewport().update()
         super().leaveEvent(e)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.main.sync_player_view()
-
-
-class PlayerWindow(QMainWindow):
-    def __init__(self, scene, main):
-        super().__init__()
-        self.main = main
-        self.setWindowTitle("Player Screen")
-        self.view = PlayerView(scene, main)
-        self.setCentralWidget(self.view)
-        self.resize(1280, 720)
-
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key_F11:
-            self.showNormal() if self.isFullScreen() else self.showFullScreen()
-        elif e.key() == Qt.Key_Escape and self.isFullScreen():
-            self.showNormal()
-        elif e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
-            dx = {Qt.Key_Left: -80, Qt.Key_Right: 80}.get(e.key(), 0)
-            dy = {Qt.Key_Up: -80, Qt.Key_Down: 80}.get(e.key(), 0)
-            self.view.nudge(dx, dy)
-        elif e.key() in (Qt.Key_Plus, Qt.Key_Equal):
-            self.view.zoom_by(1.3, True)
-        elif e.key() == Qt.Key_Minus:
-            self.view.zoom_by(1 / 1.3, True)
-        else:
-            super().keyPressEvent(e)
-
-    def closeEvent(self, e):
-        self.main.player_closed()
-        e.accept()
-

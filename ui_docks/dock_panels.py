@@ -9,9 +9,12 @@ from PySide6.QtWidgets import (
 )
 from core.config import (
     ROAD_STYLES, BUILDING_KINDS, FENCE_STYLES, TERRAIN,
-    Tokens, swatch,
+    HAZARD_PRESETS, Tokens, swatch,
 )
-from core.clock_dice import roll_dice_expression
+from core.clock_dice import (
+    roll_dice_expression, evaluate_contagion_outcome, roll_contagion_damage,
+    roll_d6_target_pool, evaluate_pf2e_degree, roll_d100_skill,
+)
 from map_canvas.canvas_items import TokenItem
 from map_canvas.vision import Vision
 from map_canvas.world_assets import list_all_props
@@ -24,24 +27,48 @@ class DockPanelsMixin:
     def build_dock(self):
         dock = QDockWidget("Tool Options", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
-        dock.setMinimumWidth(265)
+        dock.setMinimumWidth(240)
+        dock.setMaximumWidth(285)
         self.tool_stack = QStackedWidget()
+        self.tool_stack.setMinimumWidth(0)
+        self.tool_dock = dock
 
         def register_page(keys, widget):
+            widget.setMinimumWidth(0)
             idx = self.tool_stack.addWidget(widget)
             for k in keys:
                 self.tool_pages[k] = idx
 
-        # 1. Select page
+        # 1. Select page (with Quick Start for effortless onboarding)
         w_sel = QWidget()
         lay = QVBoxLayout(w_sel)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+        gb_qs = QGroupBox("Quick Start")
+        qsl = QVBoxLayout(gb_qs)
+        qsl.setSpacing(5)
+        for text, slot, accent in (
+            ("Generate World...", self.generate_state, True),
+            ("Generate Dungeon...", self.generate_dungeon_map, False),
+            ("Character Roster...", self.open_character_roster, False),
+            ("Open Player TV (F10)", self.open_player_screen, False),
+        ):
+            b = QPushButton(text)
+            if accent:
+                b.setStyleSheet("background:#1d4ed8; border-color:#3b82f6; font-weight:bold; color:#fff;")
+            b.clicked.connect(lambda _=False, sl=slot: sl())
+            qsl.addWidget(b)
+        lay.addWidget(gb_qs)
+
         gb = QGroupBox("Selection")
         gl = QVBoxLayout(gb)
-        info = QLabel("Click or drag a box to select items.\nDouble-click a token, building, or door to edit/toggle it.")
+        gl.setSpacing(5)
+        info = QLabel("Click or drag to select items.\nDouble-click a token, building, pin, or door to edit/toggle.")
         info.setWordWrap(True)
-        info.setStyleSheet("color:#9ca3af;")
+        info.setStyleSheet("color:#94a3b8;")
         gl.addWidget(info)
         for text, slot in (("Edit Selected...", self.edit_selected),
+                           ("Save as Prefab...", self.save_selection_as_prefab),
                            ("Delete Selected (Del)", self.view.delete_selected)):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, sl=slot: sl())
@@ -72,7 +99,7 @@ class DockPanelsMixin:
         # 3. Ruler & AoE Template page
         w_aoe = QWidget()
         lay = QVBoxLayout(w_aoe)
-        gb = QGroupBox("Measurement & AoE Templates")
+        gb = QGroupBox("Measurement && AoE Templates")
         f = QFormLayout(gb)
         self.aoe_shape = QComboBox()
         self.aoe_shape.addItems(["Circle", "Cone", "Line", "Cube"])
@@ -145,7 +172,7 @@ class DockPanelsMixin:
         # 6. Road / Building / Fence / DoorWall page
         w_env = QWidget()
         lay = QVBoxLayout(w_env)
-        gb = QGroupBox("Structures, Walls & Roads")
+        gb = QGroupBox("Structures, Walls && Roads")
         f = QFormLayout(gb)
         self.road_combo = QComboBox()
         self.road_combo.addItems(list(ROAD_STYLES))
@@ -173,13 +200,26 @@ class DockPanelsMixin:
         f.addRow("Fence style", self.fence_combo)
         self.dw_combo = QComboBox()
         self.dw_combo.addItems([
-            "Door (Closed = blocks sight, Open = clear)",
+            "Door (Closed = blocks sight)",
+            "Door (Open = clear)",
             "Window (Allows sight through glass)",
-            "Vision Wall (Always blocks sight)"
+            "Vision Wall (Always blocks sight)",
         ])
-        self.dw_combo.currentIndexChanged.connect(
-            lambda i: setattr(self.view, "doorwall_kind", ("door", "window", "wall")[i])
-        )
+
+        def _on_dw_mode_changed(i: int) -> None:
+            modes = [
+                ("door", False),
+                ("door", True),
+                ("window", False),
+                ("wall", False),
+            ]
+            kind, is_open = modes[i] if 0 <= i < len(modes) else ("door", False)
+            if getattr(self, "view", None) is not None:
+                self.view.doorwall_kind = kind
+                self.view.doorwall_open = is_open
+
+        self.dw_combo.currentIndexChanged.connect(_on_dw_mode_changed)
+        _on_dw_mode_changed(self.dw_combo.currentIndex())
         f.addRow("Opening / Wall", self.dw_combo)
         note = QLabel("Click or right-click any door or window to toggle Open/Closed. Windows always allow line-of-sight.")
         note.setWordWrap(True)
@@ -192,7 +232,7 @@ class DockPanelsMixin:
         # 7. Terrain & Reveal page
         w_ter = QWidget()
         lay = QVBoxLayout(w_ter)
-        gb = QGroupBox("Terrain & Manual Reveal")
+        gb = QGroupBox("Terrain && Manual Reveal")
         f = QFormLayout(gb)
         self.terrain_combo = QComboBox()
         for name, color in TERRAIN.items():
@@ -236,13 +276,21 @@ class DockPanelsMixin:
         # 9. Token placement page
         w_tok = QWidget()
         lay = QVBoxLayout(w_tok)
-        gb_cat = QGroupBox("Categories & Genre Packs")
+        gb_cat = QGroupBox("Categories && Genre Packs")
         cl = QVBoxLayout(gb_cat)
 
         pack_row = QHBoxLayout()
         self.pack_combo = QComboBox()
-        self.pack_combo.addItems(["Modern / Apocalypse", "High Fantasy", "Sci-Fi / Cyberpunk", "Western / Frontier"])
-        b_load_pack = QPushButton("Load Pack")
+        self.pack_combo.addItems([
+            "Active Ruleset (Auto)",
+            "Custom (Saved)",
+            "Modern / Apocalypse",
+            "High Fantasy",
+            "Sci-Fi / Cyberpunk",
+            "Western / Frontier",
+        ])
+        b_load_pack = QPushButton("Load")
+        b_load_pack.setFixedWidth(48)
         b_load_pack.clicked.connect(self.load_genre_pack)
         pack_row.addWidget(self.pack_combo, 1)
         pack_row.addWidget(b_load_pack)
@@ -302,7 +350,115 @@ class DockPanelsMixin:
         lay.addStretch()
         register_page(["token"], w_tok)
 
-        dock.setWidget(self.tool_stack)
+        # 10. Map Pin page
+        w_pin = QWidget()
+        lay = QVBoxLayout(w_pin)
+        gb_pin = QGroupBox("GM Map Pins && Journal")
+        pl = QVBoxLayout(gb_pin)
+        pinfo = QLabel(
+            "Click anywhere on the map to drop a zoom-invariant Map Pin with private DM notes.\n\n"
+            "• Double-click any pin in Select mode to edit notes.\n"
+            "• Right-click a pin to reveal/hide its title on the Player Screen."
+        )
+        pinfo.setWordWrap(True)
+        pinfo.setStyleSheet("color:#cbd5e1; font-size:11px;")
+        pl.addWidget(pinfo)
+        b_open_pins = QPushButton("Open Pins && Journal Dock")
+        b_open_pins.clicked.connect(lambda: (self.pin_journal_dock.show(), self.pin_journal_dock.raise_()))
+        pl.addWidget(b_open_pins)
+        lay.addWidget(gb_pin)
+        lay.addStretch()
+        register_page(["pin"], w_pin)
+
+        # 11. Tactical Floor Hazards page
+        w_haz = QWidget()
+        lay = QVBoxLayout(w_haz)
+        gb_haz = QGroupBox("Tactical Floor Hazards")
+        fh = QFormLayout(gb_haz)
+        self.hazard_combo = QComboBox()
+        self._hazard_keys = list(HAZARD_PRESETS.keys())
+        for hk in self._hazard_keys:
+            self.hazard_combo.addItem(HAZARD_PRESETS[hk]["name"], hk)
+
+        def _on_hazard_changed(idx):
+            hk = self._hazard_keys[idx] if 0 <= idx < len(self._hazard_keys) else "fire"
+            self.view.hazard_kind = hk
+            sz = HAZARD_PRESETS[hk]["size_sq"]
+            self.hazard_size_spin.blockSignals(True)
+            self.hazard_size_spin.setValue(sz)
+            self.hazard_size_spin.blockSignals(False)
+            self.view.hazard_size_sq = sz
+
+        self.hazard_combo.currentIndexChanged.connect(_on_hazard_changed)
+        fh.addRow("Preset", self.hazard_combo)
+        self.hazard_size_spin = self.add_spin(
+            fh, "Size / Radius", (1, 30), 2,
+            lambda v: setattr(self.view, "hazard_size_sq", v), " sq",
+        )
+        hnote = QLabel(
+            "Click on the map to place a persistent hazard marker (saved with the map).\n"
+            "Move, resize (right-click), or erase it anytime."
+        )
+        hnote.setWordWrap(True)
+        hnote.setStyleSheet("color:#9ca3af; font-size:11px;")
+        fh.addRow(hnote)
+        lay.addWidget(gb_haz)
+        lay.addStretch()
+        register_page(["hazard"], w_haz)
+
+        # 12. Reusable Prefabs / Room Stamps page
+        w_pre = QWidget()
+        lay = QVBoxLayout(w_pre)
+        gb_pre = QGroupBox("Prefabs && Room Stamps")
+        prl = QVBoxLayout(gb_pre)
+        self.prefab_list = QListWidget()
+        self.prefab_list.setMaximumHeight(210)
+        self.prefab_list.currentRowChanged.connect(self._on_prefab_selected)
+        prl.addWidget(self.prefab_list)
+
+        self.prefab_desc = QLabel("Pick a prefab and click on the map to stamp it.")
+        self.prefab_desc.setWordWrap(True)
+        self.prefab_desc.setStyleSheet("color:#93c5fd; font-size:11px;")
+        prl.addWidget(self.prefab_desc)
+
+        rrow = QHBoxLayout()
+        rrow.addWidget(QLabel("Rotation:"))
+        self.prefab_rot_spin = QSpinBox()
+        self.prefab_rot_spin.setRange(0, 270)
+        self.prefab_rot_spin.setSingleStep(90)
+        self.prefab_rot_spin.setWrapping(True)
+        self.prefab_rot_spin.setSuffix("°")
+        self.prefab_rot_spin.valueChanged.connect(lambda v: (setattr(self.view, "prefab_rot", v), self.view.viewport().update()))
+        b_rot90 = QPushButton("+90°")
+        b_rot90.setFixedWidth(54)
+        b_rot90.clicked.connect(lambda: self.prefab_rot_spin.setValue((self.prefab_rot_spin.value() + 90) % 360))
+        rrow.addWidget(self.prefab_rot_spin, 1)
+        rrow.addWidget(b_rot90)
+        prl.addLayout(rrow)
+
+        b_save_pre = QPushButton("Save Selected as Prefab...")
+        b_save_pre.setStyleSheet("background:#1e3a5f; border-color:#3b82f6; font-weight:bold;")
+        b_save_pre.clicked.connect(self.save_selection_as_prefab)
+        prl.addWidget(b_save_pre)
+
+        b_del_pre = QPushButton("Delete Selected Prefab")
+        b_del_pre.clicked.connect(self.delete_selected_prefab)
+        prl.addWidget(b_del_pre)
+
+        lay.addWidget(gb_pre)
+        lay.addStretch()
+        register_page(["prefab"], w_pre)
+
+        for cb in (self.bld_mode_combo, self.dw_combo, self.hazard_combo, self.pack_combo):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(10)
+
+        tscroll = QScrollArea()
+        tscroll.setWidgetResizable(True)
+        tscroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        tscroll.setFrameShape(QFrame.NoFrame)
+        tscroll.setWidget(self.tool_stack)
+        dock.setWidget(tscroll)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
 
     def on_count_changed(self, v):
@@ -312,9 +468,10 @@ class DockPanelsMixin:
 
 
     def build_player_dock(self):
-        dock = QDockWidget("Player & Vision", self)
+        dock = QDockWidget("Vision", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
-        dock.setMinimumWidth(275)
+        dock.setMinimumWidth(285)
+        dock.setMaximumWidth(365)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -360,7 +517,7 @@ class DockPanelsMixin:
         sl.addWidget(self.frame_label)
         lay.addWidget(gb_scr)
 
-        gb_vis = QGroupBox("Line-of-Sight & Fog of War")
+        gb_vis = QGroupBox("Line-of-Sight && Fog of War")
         vl = QVBoxLayout(gb_vis)
         f = QFormLayout()
         self.day_spin = self.add_spin(f, "Day vision", (10, 5000), Vision.day_ft, self.set_ranges, " ft", 10)
@@ -418,6 +575,9 @@ class DockPanelsMixin:
     def build_token_dock(self):
         dock = QDockWidget("Tokens", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        dock.setMinimumWidth(285)
+        dock.setMaximumWidth(365)
+        self.token_dock = dock
         w = QWidget()
         lay = QVBoxLayout(w)
         hint = QLabel("Click to select, double-click to focus. ★ = party vision.")
@@ -434,7 +594,9 @@ class DockPanelsMixin:
         self.profile_info_label.setStyleSheet("color:#93c5fd; background:#14171f; border:1px solid #323848; border-radius:5px; padding:6px; font-size:11px;")
         lay.addWidget(self.profile_info_label)
 
-        for text, slot in [("Zoom to Selected (Z)", self.zoom_to_selected),
+        for text, slot in [("Character Roster && Library...", self.open_character_roster),
+                           ("+ New Character...", lambda: self.open_character_creator(created_by="dm")),
+                           ("Zoom to Selected (Z)", self.zoom_to_selected),
                            ("Zoom to Party (Shift+Z)", self.zoom_to_party),
                            ("Frame Selected on TV", self.show_selected_to_players)]:
             b = QPushButton(text)
@@ -446,13 +608,16 @@ class DockPanelsMixin:
         self.player_dock.raise_()
 
     def build_clock_and_dice_dock(self):
-        dock = QDockWidget("Clock & Dice", self)
+        dock = QDockWidget("Clock", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        dock.setMinimumWidth(285)
+        dock.setMaximumWidth(365)
         w = QWidget()
         lay = QVBoxLayout(w)
 
-        # ---- 2-Hour Activity Block Clock (Contagion)
+        # ---- Data-Driven Campaign / Turn Clock
         gb_clk = QGroupBox("2-Hour Activity Block Clock")
+        self.clock_group = gb_clk
         cl = QVBoxLayout(gb_clk)
 
         self.clock_display = QLabel()
@@ -464,11 +629,12 @@ class DockPanelsMixin:
         cl.addWidget(self.clock_display)
 
         btn_row = QHBoxLayout()
-        b_prev = QPushButton("-2h")
-        b_prev.setToolTip("Rewind 1 Activity Block (2 hours)")
+        b_prev = QPushButton("-1")
+        b_prev.setToolTip("Rewind 1 clock step")
         b_prev.clicked.connect(lambda: self.step_campaign_clock(-1))
         b_next = QPushButton("+1 Block (2h)")
-        b_next.setToolTip("Advance 1 Major Activity Block (2 hours)")
+        self.btn_clock_next = b_next
+        b_next.setToolTip("Advance 1 campaign clock step")
         b_next.setStyleSheet("background-color:#1d4ed8; border-color:#3b82f6; font-weight:bold;")
         b_next.clicked.connect(lambda: self.step_campaign_clock(1))
         b_rst = QPushButton("Reset")
@@ -486,7 +652,7 @@ class DockPanelsMixin:
         lay.addWidget(gb_clk)
 
         # ---- Built-in Dice Roller & Macro Bar
-        gb_dice = QGroupBox("Dice Roller & Token Macros")
+        gb_dice = QGroupBox("Dice Roller && Token Macros")
         dl = QVBoxLayout(gb_dice)
 
         # Quick polyhedral dice buttons
@@ -554,7 +720,7 @@ class DockPanelsMixin:
 
     def reset_campaign_clock(self):
         self.campaign_clock.day = 1
-        self.campaign_clock.block_index = 4
+        self.campaign_clock.block_index = getattr(self.campaign_clock, "default_index", 0)
         self.refresh_campaign_clock_ui(sync_night=True)
 
     def on_clock_auto_night_toggled(self, checked):
@@ -563,6 +729,10 @@ class DockPanelsMixin:
             self.refresh_campaign_clock_ui(sync_night=True)
 
     def refresh_campaign_clock_ui(self, sync_night=False):
+        if hasattr(self, "clock_group"):
+            self.clock_group.setTitle(self.campaign_clock.name.replace("&", "&&"))
+        if hasattr(self, "btn_clock_next"):
+            self.btn_clock_next.setText(self.campaign_clock.step_label.replace("&", "&&"))
         day, time_range, label, is_night = self.campaign_clock.current_info()
         phase_badge = (
             "<span style='color:#93c5fd;'><b>NIGHT</b> (Low Visibility)</span>"
@@ -576,6 +746,8 @@ class DockPanelsMixin:
         if sync_night and self.campaign_clock.auto_night:
             if hasattr(self, "night_action") and self.night_action.isChecked() != is_night:
                 self.night_action.setChecked(is_night)
+        if getattr(self, "player_win", None) is not None and hasattr(self.player_win, "sync_clock"):
+            self.player_win.sync_clock()
         self.statusBar().showMessage(f"Clock: Day {day}, {time_range} ({label})")
 
     def _get_token_profile_and_bonus(self, tok):
@@ -620,16 +792,50 @@ class DockPanelsMixin:
             lbl = f"{tok.name}{job_tag}"
         self.execute_dice_roll(expr, label=lbl)
 
-    def execute_dice_roll(self, expr: str, label: str = ""):
-        idx = self.dice_adv_combo.currentIndex() if hasattr(self, "dice_adv_combo") else 0
-        adv_mode = ("normal", "adv", "dis")[idx]
+    def _broadcast_roll_entry(self, entry_html: str, status_msg: str):
+        if not hasattr(self, "roll_history"):
+            self.roll_history = []
+        self.roll_history.append(entry_html)
+        if len(self.roll_history) > 120:
+            self.roll_history = self.roll_history[-120:]
+        if hasattr(self, "dice_log"):
+            self.dice_log.append(entry_html)
+        if getattr(self, "player_win", None) is not None and hasattr(self.player_win, "append_roll_entry"):
+            self.player_win.append_roll_entry(entry_html, show_toast=True)
+        self.statusBar().showMessage(status_msg)
+
+    def execute_dice_roll(self, expr: str, label: str = "", adv_override: str = None, dc_override: int = None):
+        if adv_override in ("normal", "adv", "dis"):
+            adv_mode = adv_override
+        else:
+            idx = self.dice_adv_combo.currentIndex() if hasattr(self, "dice_adv_combo") else 0
+            adv_mode = ("normal", "adv", "dis")[idx]
         try:
             total, breakdown, is_crit, is_fumble = roll_dice_expression(expr, adv_mode)
         except Exception:
             self.statusBar().showMessage(f"Invalid dice expression: {expr}")
             return
 
-        if is_crit:
+        rname = str(getattr(self.ruleset_manager, "active_ruleset_name", "") or "").lower()
+        dice_rules = self.ruleset_manager.get_dice_rules()
+        outcome_zones = dice_rules.get("outcome_zones") if isinstance(dice_rules, dict) else None
+        is_contagion_d20 = ("contagion" in rname) and ("d20" in expr.lower())
+        is_pf2e_d20 = ("pathfinder" in rname or "pf2" in rname) and ("d20" in expr.lower())
+        use_zones = bool(outcome_zones) and (not ("contagion" in rname) or "d20" in expr.lower())
+
+        if use_zones or is_contagion_d20:
+            z_name, z_col, _z_det = evaluate_contagion_outcome(total, is_crit=is_crit, outcome_zones=outcome_zones)
+            total_html = (
+                f"<span style='color:{z_col}; font-size:13px;'><b>{total}</b></span> "
+                f"<span style='color:{z_col}; font-weight:bold;'>[{z_name}]</span>"
+            )
+        elif is_pf2e_d20 and dc_override is not None and dc_override > 0:
+            deg_lbl, deg_col = evaluate_pf2e_degree(total, dc_override, is_crit=is_crit, is_fumble=is_fumble)
+            total_html = (
+                f"<span style='color:{deg_col}; font-size:13px;'><b>{total}</b></span> "
+                f"<span style='color:{deg_col}; font-weight:bold;'>[{deg_lbl} vs DC {dc_override}]</span>"
+            )
+        elif is_crit:
             total_html = f"<span style='color:#22c55e; font-size:13px;'><b>{total} (CRIT!)</b></span>"
         elif is_fumble:
             total_html = f"<span style='color:#ef4444; font-size:13px;'><b>{total} (FUMBLE!)</b></span>"
@@ -638,8 +844,39 @@ class DockPanelsMixin:
 
         prefix = f"<b>{label}:</b> " if label else ""
         entry = f"{prefix}{expr} &rarr; {total_html} <span style='color:#9ca3af;'>({breakdown})</span>"
-        self.dice_log.append(entry)
-        self.statusBar().showMessage(f"Rolled {expr} = {total} ({breakdown})")
+        self._broadcast_roll_entry(entry, f"Rolled {expr} = {total} ({breakdown})")
+
+    def execute_opr_pool_roll(self, count: int, target: int = 4, modifier: int = 0, label: str = ""):
+        succ, sixes, _rolls, breakdown = roll_d6_target_pool(count, target, modifier)
+        col = "#22c55e" if succ > 0 else "#ef4444"
+        six_tag = f" ({sixes}× 6!)" if sixes else ""
+        prefix = f"<b>{label or 'OPR Roll'}:</b> "
+        entry = (
+            f"{prefix}<span style='color:{col}; font-size:13px;'><b>{succ} SUCCESS{'ES' if succ != 1 else ''}{six_tag}</b></span> "
+            f"<span style='color:#9ca3af;'>({breakdown})</span>"
+        )
+        self._broadcast_roll_entry(entry, f"{label or 'OPR'}: {succ} successes ({breakdown})")
+
+    def execute_brp_roll(self, target_pct: int, bonus_dice: int = 0, label: str = ""):
+        roll, outcome, col, breakdown = roll_d100_skill(target_pct, bonus_dice)
+        prefix = f"<b>{label or 'Skill Check'}:</b> "
+        entry = (
+            f"{prefix}<span style='color:{col}; font-size:13px;'><b>{roll:02d} [{outcome}]</b></span> "
+            f"<span style='color:#9ca3af;'>({breakdown})</span>"
+        )
+        self._broadcast_roll_entry(entry, f"{label or 'BRP'}: {roll:02d} [{outcome}]")
+
+    def execute_contagion_damage_roll(self, weapon_class: str, flat_bonus: int = 0, label: str = ""):
+        dice_rules = self.ruleset_manager.get_dice_rules()
+        wtable = dice_rules.get("weapon_classes") if isinstance(dice_rules, dict) else None
+        dmg, raw, tier_name, tier_col, breakdown = roll_contagion_damage(weapon_class, flat_bonus, weapon_table=wtable)
+        prefix = f"<b>{label or weapon_class}:</b> "
+        entry = (
+            f"{prefix}<span style='color:{tier_col}; font-size:13px;'><b>{dmg} DMG</b></span> "
+            f"<span style='color:{tier_col}; font-weight:bold;'>[{tier_name}]</span> "
+            f"<span style='color:#9ca3af;'>({breakdown})</span>"
+        )
+        self._broadcast_roll_entry(entry, f"Contagion Damage ({weapon_class}): {dmg} DMG ({breakdown})")
 
     def refresh_token_list(self):
         toks = [it for it in self.scene.items() if isinstance(it, TokenItem)]
@@ -656,6 +893,8 @@ class DockPanelsMixin:
             self.token_list.addItem(
                 QListWidgetItem(QIcon(pm), ("\u2605 " if t.player else "") + (t.name or "(unnamed)") + st_tag)
             )
+        if getattr(self, "player_win", None) is not None and hasattr(self.player_win, "refresh_players"):
+            self.player_win.refresh_players()
 
     def listed_token(self, item):
         row = self.token_list.row(item)

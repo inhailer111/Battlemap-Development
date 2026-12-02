@@ -1,109 +1,365 @@
 {
   "system_name": "Contagion",
-  "version": "1.0",
+  "version": "1.2",
+  "license": "Original Custom TTRPG System (Contagion)",
   "mechanics": {
+    "grid_type": "square",
     "movement_unit": "feet",
     "diagonal_rule": "5e",
-    "dice_engine": "1d20"
+    "dice_engine": "contagion_d20",
+    "day_vision_ft": 40,
+    "night_vision_ft": 15,
+    "night_noise_mod": 2
+  },
+  "clock": {
+    "name": "2-Hour Activity Block Clock",
+    "step_label": "+1 Block (2h)",
+    "default_index": 4,
+    "blocks": [
+      {"range": "00:00 – 02:00", "label": "Midnight Watch", "night": true},
+      {"range": "02:00 – 04:00", "label": "Deep Night", "night": true},
+      {"range": "04:00 – 06:00", "label": "Pre-Dawn", "night": true},
+      {"range": "06:00 – 08:00", "label": "Early Morning", "night": false},
+      {"range": "08:00 – 10:00", "label": "Morning", "night": false},
+      {"range": "10:00 – 12:00", "label": "Late Morning", "night": false},
+      {"range": "12:00 – 14:00", "label": "Midday", "night": false},
+      {"range": "14:00 – 16:00", "label": "Afternoon", "night": false},
+      {"range": "16:00 – 18:00", "label": "Late Afternoon", "night": false},
+      {"range": "18:00 – 20:00", "label": "Dusk / Nightfall", "night": true},
+      {"range": "20:00 – 22:00", "label": "Night Watch", "night": true},
+      {"range": "22:00 – 24:00", "label": "Late Night", "night": true}
+    ]
+  },
+  "status_rings": {
+    "Infected": "#22c55e",
+    "Bleeding": "#ef4444",
+    "Exhausted": "#eab308",
+    "Panicked": "#a855f7",
+    "Pinned": "#f97316",
+    "Hidden": "#9ca3af"
+  },
+  "dice_rules": {
+    "outcome_zones": [
+      {"min": -99, "max": 5, "name": "Critical Disaster", "color": "#ef4444", "detail": "Miss + severe complication (jam, noise, or zombie grab)"},
+      {"min": 6, "max": 10, "name": "Fail w/ Momentum", "color": "#f97316", "detail": "Fail, but gain positioning or safe 1-sq retreat"},
+      {"min": 11, "max": 15, "name": "Success at Cost", "color": "#eab308", "detail": "Succeed, but pay a price (ammo, scratch, or noise)"},
+      {"min": 16, "max": 99, "name": "Clean Success", "color": "#22c55e", "detail": "Clean success with zero drawbacks (Nat 20 = Max DMG)"}
+    ],
+    "weapon_classes": {
+      "Light Melee (1H)": {"stat": "Brawn", "brackets": [[1, 7, 1], [8, 14, 3], [15, 19, 5], [20, 20, 8]]},
+      "Heavy Melee (2H)": {"stat": "Brawn", "brackets": [[1, 7, 3], [8, 14, 5], [15, 19, 8], [20, 20, 12]]},
+      "Pistols / Small Cal": {"stat": "Agility", "brackets": [[1, 7, 2], [8, 14, 4], [15, 19, 7], [20, 20, 10]]},
+      "Shotguns (12-Ga)": {"stat": "Agility", "brackets": [[1, 7, 4], [8, 14, 7], [15, 19, 11], [20, 20, 15]]},
+      "Shotgun Slugs": {"stat": "Agility", "brackets": [[1, 7, 6], [8, 14, 9], [15, 19, 12], [20, 20, 16]]},
+      "Rifles / High-Cal": {"stat": "Agility", "brackets": [[1, 7, 3], [8, 14, 6], [15, 19, 10], [20, 20, 14]]},
+      "Bows (Recurve/Comp)": {"stat": "Agility", "brackets": [[1, 7, 2], [8, 14, 5], [15, 19, 8], [20, 20, 11]]},
+      "Hunting Crossbow": {"stat": "Agility", "brackets": [[1, 7, 3], [8, 14, 6], [15, 19, 9], [20, 20, 13]]}
+    }
+  },
+  "character_sheet": {
+    "layout": "contagion",
+    "stats": [
+      {"key": "brawn", "label": "Brawn", "hint": "Melee / Carry", "default": 1},
+      {"key": "agility", "label": "Agility", "hint": "Ranged / Init", "default": 1},
+      {"key": "wits", "label": "Wits", "hint": "Craft / Tech", "default": 1},
+      {"key": "grit", "label": "Grit", "hint": "Panic / Resist", "default": 1}
+    ],
+    "wound_states": ["Healthy", "Wounded (-2)", "Critical / Bleeding Out"],
+    "infection_boxes": 6,
+    "exhaustion_boxes": 4,
+    "stress_max": 10,
+    "inventory_grid": {"cols": 7, "rows": 7, "backpack_cols": 4, "backpack_rows": 4},
+    "pack_presets": [
+      {"name": "None", "cols": 0, "rows": 0},
+      {"name": "Small Daypack (3×3)", "cols": 3, "rows": 3},
+      {"name": "Hiking Pack (4×4)", "cols": 4, "rows": 4},
+      {"name": "Military Ruck (6×4 · Brawn +1)", "cols": 6, "rows": 4}
+    ],
+    "starting_tiers": [
+      {"tier": 1, "name": "Poor", "condition": "Damaged", "detail": "Caught off-guard; improvised or damaged starter items."},
+      {"tier": 2, "name": "Standard", "condition": "Worn", "detail": "Everyday job gear in standard worn condition."},
+      {"tier": 3, "name": "Prepared", "condition": "Pristine", "detail": "Full field kit, protective gear, and extra supplies."},
+      {"tier": 4, "name": "Specialist", "condition": "Pristine", "detail": "Top-tier specialist kit, heavy armor/hazmat, or upgraded weaponry."}
+    ]
   },
   "character_options": {
     "jobs": [
       {
-        "name": "Data Specialist",
-        "starting_gear": [
-          "Laptop",
-          "Multi-tool"
+        "name": "IT / Systems Administrator",
+        "primary_stats": ["wits", "grit"],
+        "bonus": "Network & Security Override: Bypass keypads/smart locks, tap CCTV, restore backup power, pilot drones.",
+        "tier_locations": ["Server Sub-Basement", "Home Office", "Data Center Hub", "DR Bunker"],
+        "tier_gear": [
+          ["Screwdriver (1x1)", "Penlight (1x1)"],
+          ["Phone (1x1)", "Box Cutter (1x1)"],
+          ["Tablet (2x1)", "Consumer Drone (2x2)"],
+          ["Rugged Laptop (2x2)", "Keycard Cloner (1x1)"]
         ],
-        "bonus": "+2 Electronics/Security, expert terminal access and network bypass."
+        "starting_gear": ["Phone (1x1)", "Box Cutter (1x1)"]
       },
       {
-        "name": "Paramedic",
-        "starting_gear": [
-          "Trauma Kit (2x1)",
-          "Bandages (1x1)"
+        "name": "Paramedic / Nurse",
+        "primary_stats": ["wits", "grit"],
+        "bonus": "Field Triage: Stabilize critical wounds, diagnose infection stages, craft sterile bandages from basic supplies.",
+        "tier_locations": ["Overturned Ambulance", "Apartment", "Hospital ER Bay", "Isolation Ward"],
+        "tier_gear": [
+          ["Trauma Shears (1x1)", "Gauze Roll (1x1)"],
+          ["Jump Kit (2x1)", "Pepper Spray (1x1)"],
+          ["Trauma Pack (2x2)", "N95 Masks (1x1)"],
+          ["Level C Suit (2x2)", "P100 Respirator (2x1)"]
         ],
-        "bonus": "+2 Medical, superior treatment efficiency for trauma and infection management."
+        "starting_gear": ["Jump Kit (2x1)", "Pepper Spray (1x1)"]
       },
       {
         "name": "Firefighter",
-        "starting_gear": [
-          "Fire Axe (3x1)",
-          "Gas Mask (2x2)"
+        "primary_stats": ["brawn", "grit"],
+        "bonus": "Breach & Rescue: Advantage on demolishing doors/rubble, hazard resistance, fire axe proficiency.",
+        "tier_locations": ["Smoke-Filled Stairwell", "Firehouse Dorm", "Equipment Bay", "HAZMAT Truck"],
+        "tier_gear": [
+          ["Scratched Pry Bar (2x1)"],
+          ["Turnout Coat (2x2)", "Halligan Tool (3x1)"],
+          ["Full Turnout Gear (2x2)", "Fire Axe (4x1)"],
+          ["SCBA Pack (2x2)", "Crash Axe (3x1)"]
         ],
-        "bonus": "+2 Strength/Breaching, handles heavy doors, axes, and environmental hazards."
+        "starting_gear": ["Turnout Coat (2x2)", "Halligan Tool (3x1)"]
       },
       {
-        "name": "Police Officer",
-        "starting_gear": [
-          "9mm Pistol (2x1)",
-          "Ammo Box (1x1)"
+        "name": "Patrol Police Officer",
+        "primary_stats": ["agility", "grit"],
+        "bonus": "Law Enforcement Kit: Handgun proficiency, tactical situational awareness, non-lethal restraint.",
+        "tier_locations": ["Subway Platform", "Patrol Cruiser", "Precinct Sally Port", "Tactical Armory"],
+        "tier_gear": [
+          ["Baton (2x1)", "Zip Ties (1x1)"],
+          ["9mm Handgun (2x1)", "Kevlar Vest (2x2)"],
+          ["9mm Handgun (2x1)", "Kevlar Vest (2x2)", "Pepper Spray (1x1)"],
+          ["12-Ga Shotgun (4x1)", "Riot Helmet (2x1)"]
         ],
-        "bonus": "+2 Firearms proficiency and tactical control during engagements."
+        "starting_gear": ["9mm Handgun (2x1)", "Kevlar Vest (2x2)"]
       },
       {
         "name": "Military Veteran",
-        "starting_gear": [
-          "Assault Rifle",
-          "Combat Knife"
+        "primary_stats": ["brawn", "agility"],
+        "bonus": "Combat Discipline: Rifle/carbine proficiency, fast jam clearance/maintenance, immune to basic panic.",
+        "tier_locations": ["Roadside Breakdown", "Suburban Garage", "Veterans Hall", "Prepper Bunker"],
+        "tier_gear": [
+          ["Trench Knife (1x1)", "Entrenching Shovel (2x1)"],
+          ["Civilian Carbine (4x1)", "Ammo Box (1x1)"],
+          ["Plate Carrier (2x2)", "Carbine (4x1)"],
+          ["Silenced Carbine (4x1)", "Gas Mask (2x1)"]
         ],
-        "bonus": "Enhanced combat readiness, weapon handling, and endurance under fire."
+        "starting_gear": ["Civilian Carbine (4x1)", "Ammo Box (1x1)"]
       },
       {
         "name": "Security Guard",
-        "starting_gear": [
-          "Flashlight",
-          "Radio"
+        "primary_stats": ["grit", "brawn"],
+        "bonus": "Vigilance: Flashlight/baton proficiency, spot ambushes early, bonus on night/low-light checks.",
+        "tier_locations": ["Boiler Room", "Mall Lobby", "Security Suite", "Armored Transport Depot"],
+        "tier_gear": [
+          ["Flashlight (1x1)", "Pocket Knife (1x1)"],
+          ["Heavy Maglite (2x1)", "Baton (2x1)"],
+          ["Taser (1x1)", "Stab Vest (2x2)"],
+          [".38 Revolver (2x1)", "Riot Shield (2x3)"]
         ],
-        "bonus": "Access control expertise, vigilant watch bonuses, and protective gear familiarity."
+        "starting_gear": ["Heavy Maglite (2x1)", "Baton (2x1)"]
       },
       {
-        "name": "Janitor",
-        "starting_gear": [
-          "Keys",
-          "Cleaning Supplies"
+        "name": "Janitor / Custodian",
+        "primary_stats": ["wits", "brawn"],
+        "bonus": "Facility Access: Master key crafting/possession, maintenance corridor routes, improvised chemical crafting.",
+        "tier_locations": ["Sewer Access Vault", "Custodial Closet", "Sanitation Bay", "Chemical Storage"],
+        "tier_gear": [
+          ["Pipe Spanner (2x1)"],
+          ["Mop Spear (3x1)", "Cleaning Chemicals (1x1)"],
+          ["Spray Nozzle (1x1)", "Brass Pipe (3x1)"],
+          ["Industrial Acid (1x1)", "Splash Suit (2x2)"]
         ],
-        "bonus": "Unconventional shortcut navigation through maintenance tunnels and waste systems."
+        "starting_gear": ["Mop Spear (3x1)", "Cleaning Chemicals (1x1)"]
       },
       {
         "name": "Construction Worker",
-        "starting_gear": [
-          "Heavy Hammer",
-          "Toolkit"
+        "primary_stats": ["brawn", "wits"],
+        "bonus": "Fortification: Double speed building barricades, heavy blunt weapon proficiency, extra carry capacity.",
+        "tier_locations": ["Flooded Trench", "Workshop Garage", "Job Site Trailer", "Industrial Steel Site"],
+        "tier_gear": [
+          ["Claw Hammer (2x1)"],
+          ["Framing Hammer (2x1)", "Crowbar (3x1)"],
+          ["Reciprocating Saw (3x1)", "Nailgun (2x1)"],
+          ["Demo Saw (3x2)", "Rivet Gun (2x1)"]
         ],
-        "bonus": "Heavy lifting capacity and structural reinforcement proficiency."
+        "starting_gear": ["Framing Hammer (2x1)", "Crowbar (3x1)"]
       },
       {
         "name": "Auto Mechanic",
-        "starting_gear": [
-          "Crowbar (2x1)",
-          "Duct Tape (1x1)"
+        "primary_stats": ["wits", "agility"],
+        "bonus": "Motorpool: Hotwire vehicles, repair disabled engines/generators, craft improvised vehicle armor.",
+        "tier_locations": ["Drainage Trench", "Driveway", "Repair Garage", "Fleet Depot"],
+        "tier_gear": [
+          ["Open-End Spanner (2x1)"],
+          ["Breaker Bar (3x1)", "Tire Iron (2x1)"],
+          ["Impact Wrench (2x1)", "Pry Bar (2x1)"],
+          ["Oxy-Torch (3x2)", "Pipe Wrench (2x1)"]
         ],
-        "bonus": "+2 Repair/Crafting, excellent for fixing vehicles, engines, and improvised tools."
+        "starting_gear": ["Breaker Bar (3x1)", "Tire Iron (2x1)"]
       },
       {
-        "name": "Sorting / Logistics",
-        "starting_gear": [
-          "Clipboard",
-          "Vest"
+        "name": "Delivery Driver / Courier",
+        "primary_stats": ["agility", "grit"],
+        "bonus": "Urban Navigation: Faster sprint speed, instant knowledge of alleys/shortcuts, dodge bonus in tight spaces.",
+        "tier_locations": ["Dead-End Alley", "Delivery Van", "Sorting Center", "Armored Express Van"],
+        "tier_gear": [
+          ["Tape Gun (1x1)", "Bike U-Lock (2x1)"],
+          ["Box Cutter (1x1)", "Courier Satchel (2x1)"],
+          ["Hand Truck (2x2)", "Heavy Shears (2x1)"],
+          ["Kevlar Vest (2x2)", "Stun Gun (1x1)"]
         ],
-        "bonus": "Inventory management and spatial efficiency optimizations for carrying gear."
+        "starting_gear": ["Box Cutter (1x1)", "Courier Satchel (2x1)"]
       },
       {
-        "name": "Warehouse Dispatch",
-        "starting_gear": [
-          "Radio",
-          "Flashlight"
+        "name": "Warehouse Worker / Logistics",
+        "primary_stats": ["brawn", "grit"],
+        "bonus": "Resource Management: Optimized inventory slots, locate hidden caches, pry open heavy freight doors.",
+        "tier_locations": ["Ruptured Container", "Racking Aisle", "Dispatch Office", "Cold Storage Vault"],
+        "tier_gear": [
+          ["Banding Cutter (1x1)"],
+          ["Pry Bar (2x1)", "Steel-Toe Boots (2x1)"],
+          ["Forklift Pin (2x1)", "Crowbar (3x1)"],
+          ["Freezer Suit (2x2)", "Hazmat Kit (2x1)"]
         ],
-        "bonus": "Supply chain insight and efficient scavenging yields in industrial zones."
+        "starting_gear": ["Pry Bar (2x1)", "Steel-Toe Boots (2x1)"]
       },
       {
         "name": "Park Ranger / Hunter",
-        "starting_gear": [
-          "Hunting Rifle (7x1)",
-          "Knife (2x1)"
+        "primary_stats": ["agility", "wits"],
+        "bonus": "Wilderness & Tracking: Silent outdoor movement, game tracking, hunting rifle proficiency, foraging.",
+        "tier_locations": ["Overgrown Ravine", "Trailhead Parking", "Ranger Outpost", "Command Cabin"],
+        "tier_gear": [
+          ["Skinning Knife (1x1)"],
+          ["Hunting Knife (1x1)", "Filter Bottle (1x1)"],
+          ["Bolt-Action .308 Rifle (4x1)", "Ammo Box (1x1)"],
+          ["Scoped Rifle (4x1)", ".357 Revolver (2x1)"]
         ],
-        "bonus": "+2 Survival/Tracking, wilderness navigation, and proficiency with hunting gear and bows."
+        "starting_gear": ["Hunting Knife (1x1)", "Filter Bottle (1x1)"]
       }
     ]
-  }
+  },
+  "enemies": [
+    {"name": "Shambler", "initials": "SH", "color": "#65a30d", "size": 1, "hp": 5, "armor": 0, "speed_sq": 2, "damage": "2 DMG (+1 Inf on Disaster)", "special": "Grapple Drag: Adjacent end-of-turn forces Brawn/Agility 11+ or Move = 0."},
+    {"name": "Runner", "initials": "RN", "color": "#ea580c", "size": 1, "hp": 7, "armor": 0, "speed_sq": 6, "damage": "4 DMG + Grit 11+ vs Panic/Inf", "special": "Ambush Reflex: Acts first unless higher-Agility survivor holds ranged action (sprints 8 sq)."},
+    {"name": "Bloater", "initials": "BL", "color": "#9333ea", "size": 1, "hp": 12, "armor": 0, "speed_sq": 2, "damage": "3 Blunt Slam DMG", "special": "Toxic Detonation (0 HP): 3×3 rupture deals 4 Acid DMG + Grit 11+ or +1 Inf. Fire/explosives pop instantly."},
+    {"name": "Juggernaut", "initials": "JG", "color": "#b91c1c", "size": 2, "hp": 20, "armor": 2, "speed_sq": 3, "damage": "6 Heavy Slam (Knockback 2 sq + Prone)", "special": "Armor 2 (non-AP). Barricade Crusher: 3× damage to barricades & doors."},
+    {"name": "Swarm", "initials": "SW", "color": "#7f1d1d", "size": 3, "hp": 25, "armor": 0, "speed_sq": 3, "damage": "4 Auto DMG/turn (Engulf)", "special": "3×3 Mass Entity: Brawn 16+ to break out. Takes 2× DMG from Shotguns, Fire, and Explosives."}
+  ],
+  "gm_tables": {
+    "scavenging": {
+      "Residential / Apartments": [
+        [1, 4, "Ransacked & Empty — Broken glass, debris, zero usable loot."],
+        [5, 8, "1× Scrap Component — Duct tape, cloth rags, or loose screws (1×1)."],
+        [9, 12, "Canned Food / Bottled Drink — 1 Ration (1×1)."],
+        [13, 15, "Basic First Aid / Comfort — Bandage, painkillers, or cigarettes (1×1)."],
+        [16, 18, "Improvised Weapon / Tool — Kitchen knife (1×1), hammer (2×1), or bat (3×1)."],
+        [19, 20, "Hidden Cache — .38 Revolver (2×1) w/ 6 rounds, or locked fireproof safe."]
+      ],
+      "Medical Clinic / Pharmacy": [
+        [1, 4, "Biohazard / Picked Clean — Medical waste; risk of needle puncture."],
+        [5, 8, "1× Medical Chemical — Rubbing alcohol, iodine, or peroxide (1×1)."],
+        [9, 12, "Sterile First Aid Kit — Bandages + suture needle; stops bleeding (1×1)."],
+        [13, 15, "Prescription Antibiotics — Treats illness, poison, or septic wounds (1×1)."],
+        [16, 18, "Surgical Trauma Kit — Stabilizes 0 HP characters instantly (2×1)."],
+        [19, 20, "Rare Antiviral / Stasis Injector — Halts or clears 1–2 Infection boxes (1×1)."]
+      ],
+      "Hardware Store / Workshop": [
+        [1, 4, "Barren Shelves — Scattered dry plaster and empty toolboxes."],
+        [5, 8, "1× Scrap Hardware / Metal — Nails, steel brackets, or copper pipe (1×1)."],
+        [9, 12, "Construction Lumber / Plywood — 1 Plank (2×4, 8 Structural HP) or 2×4 bundle."],
+        [13, 15, "Heavy Work Tool — Crowbar (3×1), sledgehammer (4×1), hatchet (2×1), or wrench."],
+        [16, 18, "Specialty Defense Gear — Box of nails (1×1) + barbed wire roll (2×2) + hardware."],
+        [19, 20, "Power Tool / Generator Part — Working chainsaw w/ fuel, or portable generator."]
+      ],
+      "Police Station / Gun Shop": [
+        [1, 4, "Breached Armory — Shot-up lockers, spent casings, ruined racks."],
+        [5, 8, "Tactical Utility — Flashlight (1×1), handcuffs (1×1), or duty holster."],
+        [9, 12, "Loose Ammunition Box — 10× 9mm rounds or 6× 12-ga shells (1×1)."],
+        [13, 15, "Ballistic Protection — Kevlar Vest (2×2); reduces non-piercing DMG by 2."],
+        [16, 18, "Service Firearm — 9mm Service Pistol (2×1) or Pump Shotgun (4×1) w/ partial ammo."],
+        [19, 20, "Tactical Arsenal — Military Carbine / Hunting Rifle (4×1) w/ 20× AP rounds."]
+      ],
+      "Gas Station / Convenience Store": [
+        [1, 4, "Burned / Looted Out — Shattered display racks and stale trash."],
+        [5, 8, "Junk Snacks — Packaged candy/chips; half-value ration (1×1)."],
+        [9, 12, "Roadside Map & Utility — City map, matches/lighter, or work gloves (1×1)."],
+        [13, 15, "Bottled Water & Energy Drinks — Restores 1 Exhaustion check (1×1)."],
+        [16, 18, "Jerry Can w/ Fuel — 1 Gal gas (2×2); craft 2 Molotovs or run generator."],
+        [19, 20, "Vehicle Repair Cache — Battery jump pack + siphon hose + tire iron."]
+      ]
+    },
+    "item_condition": [
+      [1, 5, "Ruined / Contaminated", "#ef4444", "Food: Poisoned · Weapon: Jams/breaks after 1 round · Ammo: 50% misfire · Meds: Grit or +1 Inf · Tools: Breaks 1st use."],
+      [6, 10, "Degraded / Fragile", "#f97316", "Food: Stale (boil or Grit 11+) · Weapon: -1 DMG · Ammo: Jams on 1–7 · Meds: Heals 1 HP · Fort: 50% HP."],
+      [11, 17, "Standard Working", "#eab308", "Field-ready; functions exactly as written with standard durability."],
+      [18, 20, "Pristine / Surplus", "#22c55e", "Food: +1 extra Stress/Exh clear · Weapon: +1 Flat DMG · Ammo: +1 Hit, 0 jam · Meds: +2 bonus HP · Fort: +5 HP."]
+    ],
+    "encounter_composition": [
+      [1, 6, "Lone Lurker / Crawler", "1 Shambler hidden 2–3 sq away (immediate surprise risk).", [["Shambler", 1]]],
+      [7, 11, "Wandering Pack", "2–3 Shamblers drawn by ambient sound (6–8 sq away).", [["Shambler", 3]]],
+      [12, 15, "Fast Attack Ambush", "1–2 Runners sprinting directly toward survivors (8 sq away).", [["Runner", 2]]],
+      [16, 18, "Hazardous Threat", "1 Bloater + 1–2 Shamblers (5 sq away; toxic detonation hazard).", [["Bloater", 1], ["Shambler", 2]]],
+      [19, 20, "Roaming Swarm / Apex", "1 Juggernaut + 1 Runner OR Swarm breaching entry (8–10 sq away).", [["Juggernaut", 1], ["Runner", 1]]]
+    ],
+    "noise_meter": [
+      [1, 6, "Silence Holds", "#22c55e", "No immediate infected reaction.", []],
+      [7, 13, "Distant Groans", "#eab308", "1d4 Shamblers enter from map edges next turn.", [["Shambler", 3]]],
+      [14, 18, "Active Response", "#f97316", "1d4 Runners rush directly toward the noise source!", [["Runner", 2]]],
+      [19, 99, "HORDE ALERT!", "#ef4444", "A Swarm (3×3) enters the grid tracking the survivors!", [["Swarm", 1]]]
+    ],
+    "location_breaches": [
+      [1, 5, "Active Alarm / Trap — Security siren or rigged noise trap triggers immediate Noise Escalation!"],
+      [6, 10, "Structural Hazard — Ceiling collapse, broken floor, or live wire; Brawn 11+ or take 2 DMG."],
+      [11, 15, "Corpse Hazard — Rotting pile or trapped crawler under debris; scratch/infection risk."],
+      [16, 18, "Reinforced Deadbolt — Heavy barred barrier; requires crowbar, lockpick, or loud breach."],
+      [19, 20, "Secure Strongpoint — Fortified entry, intact windows, zero immediate hazards."]
+    ],
+    "survivors": [
+      [1, 5, "Hostile Raiders — Aggressive bandits demanding gear/food or ambushing at gunpoint."],
+      [6, 10, "Desperate Civilians — Panicked survivors; flee or fight viciously if cornered."],
+      [11, 15, "Scavenger Barterers — Neutral group willing to trade ammo, scrap, or meds 1-for-1."],
+      [16, 18, "Wounded Survivor — Needs medical aid; offers map cache intel if saved."],
+      [19, 20, "Allied Specialist — Skilled Doctor, Mechanic, or Ex-Soldier willing to assist."]
+    ],
+    "weather": [
+      [1, 5, "Downpour / Heavy Fog", "Vision capped at 4 sq (20 ft); gunshots silenced 50%; tracking fails.", 20, 15],
+      [6, 10, "Extreme Heat / Freezing Cold", "Food/water use doubles; -1 to physical checks.", 40, 15],
+      [11, 17, "Overcast / Calm", "Standard baseline visibility (Day 40 ft / Night 15 ft).", 40, 15],
+      [18, 20, "Clear Sky / Bright Moonlight", "Night vision increases to 6 sq (30 ft); scavenging gets Advantage.", 40, 30]
+    ],
+    "vehicles": [
+      [1, 5, "Scrap Metal — Dead battery, flat tires, engine stripped clean."],
+      [6, 10, "Fumes Only — Runs rough; fuel lasts 1 travel task before sputtering out."],
+      [11, 15, "Quarter Tank — Intact engine; Wits hotwire/repair 11+ to start."],
+      [16, 18, "Half Tank — Working battery & tires; minor body damage."],
+      [19, 20, "Full Tank & Turn-Key — Keys in visor, pristine state, first aid kit in glovebox."]
+    ]
+  },
+  "quick_rules": [
+    {"title": "Core d20 Flat Zones", "text": "Roll 1d20 + Stat (Brawn/Agility/Wits/Grit; start +0, +1 to two Job stats + 6 pts, max +4). 1–5: Critical Disaster. 6–10: Fail w/ Momentum (1-sq safe retreat). 11–15: Success at Cost (ammo/scratch/noise). 16–20: Clean Success (Nat 20 = Max DMG)."},
+    {"title": "2-Step Combat & Bare-d20 Damage", "text": "Step 1: Roll d20 + Brawn (Melee) or Agility (Ranged). On 11+, Step 2: Roll bare d20 against weapon class bracket (1–7 Glance / 8–14 Solid / 15–19 Heavy / 20 Crit). Zombies never roll attacks — damage/grabs trigger on adjacency or 1–5 Disasters."},
+    {"title": "Initiative, Movement & Grapples", "text": "Highest Agility goes first. Move = 5 + Agility//2 sq (1:1 diagonals, Sprint = 2×). Grappled = Move 0, no 2H firearms; break free with 11+ Brawn/Agility or ally hit (11+)."},
+    {"title": "12-Tick Daily Clock (2h/Task)", "text": "Daylight (Tasks 1–6, 06:00–18:00): 8 sq (40 ft) vision. Nightfall (Tasks 7–12, 18:00–06:00): 3 sq (15 ft) vision & +2 Noise Escalation. Safe limit: 8 tasks (~16h); 3 tasks (6h) sleep clears 1 Exhaustion (2 w/ food & water)."},
+    {"title": "Crafting & Fortification (d20 + Wits)", "text": "1–5 Ruined · 6–10 Fragile · 11–15 Standard · 16–20 Masterwork. Quick Barricade (1 Action): 5 HP · Plywood (2×4): 8 HP · Reinforced Plating: 15 HP · Metal Sheet (3×4): 18 HP · Quick-Set Concrete (3×3): 30 HP."}
+  ],
+  "conditions": [
+    {"name": "Grappled", "effect": "Move 0, no 2H ranged; zombie bites next turn (4 DMG + 2 Infection + Grit 11+) unless broken."},
+    {"name": "Wounded (≤50% HP)", "effect": "-2 to Brawn & Agility checks; -1 sq movement."},
+    {"name": "Critical (0 HP)", "effect": "Incapacitated, crawl 1 sq/turn; stabilize via Wits (First Aid) within 3 turns or bleed out."},
+    {"name": "Infection (1–6)", "effect": "Grit 11+ when marked (else -1 all stats). 1–2 Exposed · 3–4 Symptomatic (-2 ranged) · 5 Terminal (half move) · 6 TURNED."},
+    {"name": "Exhaustion (1–4)", "effect": "1: -1 Agi/Wits · 2: -1 sq Move, no Sprint · 3: Disadv all & Max HP halved · 4: Collapse."},
+    {"name": "Stress (0–10)", "effect": "0–3 Stable · 4–6 Shaken (-1 Ranged, no complex craft) · 7–9 Panic · 10 Psych Break (trauma quirk, reset 5)."}
+  ],
+  "reference_items": [
+    {"name": "Light Melee (1H) / Heavy Melee (2H)", "detail": "1/3/5/8 DMG · 3/5/8/12 DMG"},
+    {"name": "Pistols / Shotguns / Slugs", "detail": "2/4/7/10 · 4/7/11/15 · Slugs 6/9/12/16 DMG"},
+    {"name": "Rifles / Bows / Crossbow", "detail": "3/6/10/14 · Bow 2/5/8/11 (silent) · Crossbow 3/6/9/13 (8+ arrow recovery)"},
+    {"name": "Weapon Mods (Wits 11+)", "detail": "Barbed Wire (+2 DMG + bleed) · Serrated (+1 Glance/+2 Crit) · Suppressor (noise 2 sq, 3 shots) · Flashlight (6-sq cone) · Red Dot (+2 Hit ≤8 sq) · Scope (+3 Hit 10+ sq)"},
+    {"name": "Special Ammo", "detail": "Hollow-Point (+3 vs unarmored) · AP (ignores armor/wood) · Incendiary (2 burn/turn + 3-sq light) · Broadhead (+2 DMG) · Explosive Arrow (8 DMG 2×2)"},
+    {"name": "Craftables", "detail": "Sterile Bandage (3 HP) · Molotov (3 burn/turn 2×2) · Nail Bomb (8 DMG 2×2, loud 12+ sq) · Spike Trap (4 DMG + halt) · Noise Rig (3 turns, lures 12 sq)"}
+  ]
 }

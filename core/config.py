@@ -55,7 +55,7 @@ STANDARD_BUILDING_FT = {
 }
 FENCE_STYLES = {"Wood": ("#7a4f2a", 3), "Stone wall": ("#7f7f7f", 10), "Hedge": ("#3f7d3a", 14)}
 
-STATUS_COLORS = {
+DEFAULT_STATUS_COLORS = {
     "Bloodied": "#ef4444",
     "Poisoned": "#22c55e",
     "Stunned": "#eab308",
@@ -63,30 +63,46 @@ STATUS_COLORS = {
     "Concentrating": "#3b82f6",
     "Hidden": "#9ca3af",
 }
+STATUS_COLORS = dict(DEFAULT_STATUS_COLORS)
+
+
+def apply_status_rings(rings: dict = None):
+    """Update active STATUS_COLORS in-place from the active ruleset JSON so token rings & menus auto-sync."""
+    STATUS_COLORS.clear()
+    if isinstance(rings, dict) and rings:
+        for k, v in rings.items():
+            STATUS_COLORS[str(k)] = str(v)
+    else:
+        STATUS_COLORS.update(DEFAULT_STATUS_COLORS)
 
 APP_STYLESHEET = """
 QMainWindow, QDialog {
-    background-color: #181a20;
-    color: #e5e7eb;
+    background-color: #13161d;
+    color: #e2e8f0;
 }
 QMenuBar {
-    background-color: #14161b;
-    color: #d1d5db;
-    border-bottom: 1px solid #2a2e39;
-    padding: 2px;
+    background-color: #0f1218;
+    color: #cbd5e1;
+    border-bottom: 1px solid #232836;
+    padding: 2px 4px;
+    font-size: 12px;
 }
-QMenuBar::item:selected {
-    background-color: #262a35;
+QMenuBar::item {
+    padding: 4px 8px;
     border-radius: 4px;
 }
+QMenuBar::item:selected {
+    background-color: #242a38;
+    color: #ffffff;
+}
 QMenu {
-    background-color: #1e2129;
-    color: #e5e7eb;
-    border: 1px solid #323746;
+    background-color: #181c26;
+    color: #e2e8f0;
+    border: 1px solid #2e3547;
     padding: 4px;
 }
 QMenu::item {
-    padding: 5px 24px 5px 12px;
+    padding: 5px 22px 5px 10px;
     border-radius: 4px;
 }
 QMenu::item:selected {
@@ -94,54 +110,83 @@ QMenu::item:selected {
     color: #ffffff;
 }
 QToolBar {
-    background-color: #1b1e26;
-    border-bottom: 1px solid #2a2e39;
-    spacing: 3px;
-    padding: 4px 6px;
+    background-color: #151922;
+    border-bottom: 1px solid #232836;
+    spacing: 4px;
+    padding: 3px 6px;
 }
 QToolBar::separator {
-    background-color: #2f3442;
+    background-color: #2a3040;
     width: 1px;
     margin: 4px 5px;
 }
 QToolButton {
     background-color: transparent;
-    color: #d1d5db;
+    color: #cbd5e1;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 4px 6px;
+    padding: 4px 7px;
     font-size: 11px;
+    font-weight: 600;
 }
 QToolButton:hover {
-    background-color: #272b36;
-    border-color: #363c4c;
+    background-color: #232938;
+    border-color: #343d52;
+    color: #ffffff;
 }
 QToolButton:checked {
     background-color: #1d4ed8;
     border-color: #3b82f6;
     color: #ffffff;
 }
-QDockWidget {
-    color: #e5e7eb;
+QFrame#ToolRail {
+    background-color: #11151d;
+    border-right: 1px solid #232836;
+}
+QLabel#RailHeader {
+    color: #64748b;
+    font-size: 9px;
     font-weight: bold;
+    letter-spacing: 0.6px;
+    padding: 4px 0 1px 0;
+}
+QToolButton#RailBtn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px;
+}
+QToolButton#RailBtn:hover {
+    background-color: #1e2536;
+    border-color: #334155;
+}
+QToolButton#RailBtn:checked {
+    background-color: #1d4ed8;
+    border-color: #60a5fa;
+}
+QDockWidget {
+    color: #e2e8f0;
+    font-weight: bold;
+    font-size: 12px;
 }
 QDockWidget::title {
-    background-color: #14161b;
-    padding: 7px 10px;
-    border-bottom: 1px solid #2a2e39;
-    border-top: 1px solid #2a2e39;
+    background-color: #10131a;
+    padding: 5px 10px;
+    border-bottom: 1px solid #232836;
+    border-top: 1px solid #232836;
 }
 QDockWidget > QWidget, QScrollArea, QScrollArea > QWidget > QWidget {
-    background-color: #1b1e26;
-    color: #e5e7eb;
+    background-color: #151922;
+    color: #e2e8f0;
 }
 QGroupBox {
-    background-color: #212530;
-    border: 1px solid #2e3443;
+    background-color: #1a1f2b;
+    border: 1px solid #272f40;
     border-radius: 7px;
-    margin-top: 14px;
-    padding: 12px 10px 10px 10px;
+    margin-top: 12px;
+    padding: 10px 8px 8px 8px;
     font-weight: bold;
+    font-size: 11px;
     color: #93c5fd;
 }
 QGroupBox::title {
@@ -149,49 +194,58 @@ QGroupBox::title {
     subcontrol-position: top left;
     left: 10px;
     padding: 0 5px;
-    background-color: #212530;
+    background-color: #151922;
 }
 QLabel {
-    color: #d1d5db;
+    color: #cbd5e1;
+    font-size: 11px;
 }
 QPushButton {
-    background-color: #292e3c;
-    color: #f3f4f6;
-    border: 1px solid #3b4254;
+    background-color: #222836;
+    color: #f1f5f9;
+    border: 1px solid #333c4f;
     border-radius: 5px;
-    padding: 5px 10px;
+    padding: 4px 8px;
+    font-size: 11px;
 }
 QPushButton:hover {
-    background-color: #343b4d;
-    border-color: #4f5870;
+    background-color: #2d3548;
+    border-color: #475569;
 }
 QPushButton:pressed {
-    background-color: #1f2430;
+    background-color: #1a1f2b;
+}
+QPushButton:checked {
+    background-color: #1d4ed8;
+    border-color: #60a5fa;
+    color: #ffffff;
 }
 QLineEdit, QSpinBox, QComboBox, QTextEdit {
-    background-color: #14171f;
-    color: #f3f4f6;
-    border: 1px solid #323848;
+    background-color: #0f1219;
+    color: #f1f5f9;
+    border: 1px solid #2c3446;
     border-radius: 5px;
-    padding: 4px 7px;
-    min-height: 20px;
+    padding: 3px 6px;
+    min-height: 18px;
+    font-size: 11px;
 }
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus {
     border-color: #3b82f6;
 }
 QComboBox::drop-down {
     border: none;
-    width: 20px;
+    width: 18px;
 }
 QListWidget {
-    background-color: #14171f;
-    color: #f3f4f6;
-    border: 1px solid #323848;
+    background-color: #0f1219;
+    color: #f1f5f9;
+    border: 1px solid #2c3446;
     border-radius: 5px;
     padding: 2px;
+    font-size: 11px;
 }
 QListWidget::item {
-    padding: 4px 6px;
+    padding: 3px 6px;
     border-radius: 4px;
 }
 QListWidget::item:selected {
@@ -199,57 +253,60 @@ QListWidget::item:selected {
     color: #ffffff;
 }
 QCheckBox {
-    color: #d1d5db;
-    spacing: 6px;
+    color: #cbd5e1;
+    spacing: 5px;
+    font-size: 11px;
 }
 QCheckBox::indicator {
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
     border-radius: 3px;
-    border: 1px solid #454d63;
-    background-color: #14171f;
+    border: 1px solid #475569;
+    background-color: #0f1219;
 }
 QCheckBox::indicator:checked {
     background-color: #2563eb;
-    border-color: #3b82f6;
+    border-color: #60a5fa;
 }
 QSlider::groove:horizontal {
-    height: 6px;
-    background: #14171f;
+    height: 5px;
+    background: #0f1219;
     border-radius: 3px;
 }
 QSlider::handle:horizontal {
     background: #3b82f6;
-    width: 14px;
-    height: 14px;
+    width: 13px;
+    height: 13px;
     margin: -4px 0;
     border-radius: 7px;
 }
 QTabBar::tab {
-    background-color: #14161b;
-    color: #9ca3af;
-    padding: 6px 12px;
-    border: 1px solid #2a2e39;
+    background-color: #10131a;
+    color: #94a3b8;
+    padding: 5px 6px;
+    border: 1px solid #232836;
     border-bottom: none;
     border-top-left-radius: 5px;
     border-top-right-radius: 5px;
+    font-size: 11px;
 }
 QTabBar::tab:selected {
-    background-color: #1b1e26;
-    color: #ffffff;
+    background-color: #1a1f2b;
+    color: #f8fafc;
     font-weight: bold;
 }
 QStatusBar {
-    background-color: #14161b;
-    color: #9ca3af;
-    border-top: 1px solid #2a2e39;
+    background-color: #0f1218;
+    color: #94a3b8;
+    border-top: 1px solid #232836;
+    font-size: 11px;
 }
 QStatusBar QLabel {
-    background-color: #212530;
-    color: #d1d5db;
-    border: 1px solid #2e3443;
+    background-color: #1a1f2b;
+    color: #cbd5e1;
+    border: 1px solid #272f40;
     border-radius: 4px;
-    padding: 2px 8px;
+    padding: 1px 7px;
     margin: 1px 2px;
     font-size: 11px;
 }
@@ -269,15 +326,21 @@ TOOL_ICONS = {
     "building": '<path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z" fill="#e5e7eb"/>',
     "fence": '<path d="M5 5v14M12 5v14M19 5v14M3 9h18M3 15h18" stroke="#e5e7eb" stroke-width="2.2" stroke-linecap="round"/>',
     "door": '<rect x="6" y="3" width="12" height="18" rx="1" fill="none" stroke="#f59e0b" stroke-width="2.2"/><circle cx="15" cy="12" r="1.5" fill="#f59e0b"/>',
-<<<<<<< HEAD
-=======
     "doorwall": '<path d="M3 6h6v12H3z" fill="none" stroke="#60a5fa" stroke-width="2"/><rect x="12" y="4" width="9" height="16" rx="1" fill="none" stroke="#f59e0b" stroke-width="2.2"/><circle cx="19" cy="12" r="1.5" fill="#f59e0b"/>',
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
     "prop": '<rect x="3" y="8" width="18" height="8" rx="3" fill="#e5e7eb"/><circle cx="7" cy="17" r="2.2" fill="#93c5fd"/><circle cx="17" cy="17" r="2.2" fill="#93c5fd"/>',
     "token": '<circle cx="12" cy="8" r="4" fill="#e5e7eb"/><path d="M5 20c0-3.8 3.1-6.5 7-6.5s7 2.7 7 6.5" fill="#e5e7eb"/>',
     "reveal": '<path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6z" fill="none" stroke="#22d3ee" stroke-width="2.2"/><circle cx="12" cy="12" r="3" fill="#22d3ee"/>',
+    "pin": '<path d="M12 2a6 6 0 0 0-6 6c0 4.5 6 13 6 13s6-8.5 6-13a6 6 0 0 0-6-6z" fill="#f59e0b" stroke="#111827" stroke-width="1.5"/><circle cx="12" cy="8" r="2.2" fill="#111827"/>',
+    "hazard": '<path d="M12 3L2 20h20L12 3z" fill="rgba(239,68,68,0.28)" stroke="#ef4444" stroke-width="2" stroke-linejoin="round"/><path d="M12 9v5" stroke="#fde047" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17" r="1.2" fill="#fde047"/>',
+    "prefab": '<rect x="3" y="3" width="8" height="8" rx="1.5" fill="#60a5fa"/><rect x="13" y="3" width="8" height="8" rx="1.5" fill="#34d399"/><rect x="3" y="13" width="8" height="8" rx="1.5" fill="#f59e0b"/><rect x="13" y="13" width="8" height="8" rx="1.5" fill="none" stroke="#e5e7eb" stroke-width="1.8" stroke-dasharray="2 2"/>',
     "night": '<path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z" fill="#93c5fd"/>',
     "laser": '<circle cx="12" cy="12" r="4" fill="#ef4444"/><circle cx="12" cy="12" r="8" fill="none" stroke="#ef4444" stroke-width="1.8" stroke-dasharray="3 2"/>',
+    "world": '<circle cx="12" cy="12" r="9" fill="none" stroke="#38bdf8" stroke-width="2"/><path d="M3.5 12h17M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18" fill="none" stroke="#38bdf8" stroke-width="1.6"/>',
+    "dungeon": '<rect x="3" y="4" width="7" height="7" rx="1" fill="none" stroke="#fbbf24" stroke-width="2"/><rect x="14" y="13" width="7" height="7" rx="1" fill="none" stroke="#fbbf24" stroke-width="2"/><path d="M10 7.5h5v5.5" fill="none" stroke="#fbbf24" stroke-width="2"/>',
+    "roster": '<circle cx="9" cy="8" r="3.2" fill="#a78bfa"/><path d="M3.5 19c0-3 2.4-5 5.5-5s5.5 2 5.5 5" fill="#a78bfa"/><circle cx="16.5" cy="9.5" r="2.4" fill="#c4b5fd"/><path d="M15 19c0-2.1 1.5-3.6 3.5-3.6 1 0 1.8.4 2.4 1" fill="none" stroke="#c4b5fd" stroke-width="1.8"/>',
+    "tv": '<rect x="2.5" y="4.5" width="19" height="13" rx="2" fill="none" stroke="#34d399" stroke-width="2"/><path d="M8 20.5h8M12 17.5v3" stroke="#34d399" stroke-width="2" stroke-linecap="round"/>',
+    "panels": '<rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="#cbd5e1" stroke-width="2"/><line x1="14.5" y1="4" x2="14.5" y2="20" stroke="#cbd5e1" stroke-width="2"/>',
+    "sliders": '<line x1="4" y1="7" x2="20" y2="7" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="#60a5fa"/><line x1="4" y1="17" x2="20" y2="17" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/><circle cx="15" cy="17" r="2.2" fill="#60a5fa"/>',
 }
 
 
@@ -317,6 +380,48 @@ class Zoom:
 class Tokens:
     min_dm = 28   # smallest a token is drawn on the DM screen, in pixels
     min_tv = 44   # smallest a token is drawn on the player screen, in pixels
+
+
+FLOOR_ORDER = ("B1", "1F", "2F", "3F", "Roof")
+
+
+class Floors:
+    active = "1F"
+    show_ghost = True
+
+
+FORTIFICATION_PRESETS = [
+    ("Glass Window (5 HP)", 5),
+    ("Interior Wood Door (8 HP)", 8),
+    ("Exterior Door / Light Barricade (15 HP)", 15),
+    ("Boarded Door / Heavy Barricade (18 HP)", 18),
+    ("Reinforced Metal / Concrete (30 HP)", 30),
+]
+
+HAZARD_PRESETS = {
+    "fire":  {"name": "Fire / Molotov (2×2 sq)",      "shape": "square", "size_sq": 2,  "color": "#f97316"},
+    "blast": {"name": "Blast / Explosion (2×2 sq)",   "shape": "circle", "size_sq": 2,  "color": "#ef4444"},
+    "acid":  {"name": "Bloater Rupture / Acid (3×3)", "shape": "circle", "size_sq": 3,  "color": "#84cc16"},
+    "smoke": {"name": "Smoke / Tear Gas (3×3 sq)",    "shape": "circle", "size_sq": 3,  "color": "#94a3b8"},
+    "noise": {"name": "Noise Radius Ring (12 sq)",    "shape": "ring",   "size_sq": 12, "color": "#facc15"},
+}
+
+PIN_CATEGORIES = {
+    "Quest / Objective": "#f59e0b",
+    "Safehouse":         "#22c55e",
+    "Danger / Horde":    "#ef4444",
+    "Loot / Cache":      "#38bdf8",
+    "NPC / Faction":     "#a855f7",
+    "Note":              "#e2e8f0",
+}
+
+LIGHT_PRESETS = [
+    ("None (No Light)",                      0,  360, "#fef08a"),
+    ("Tactical Flashlight (30 ft · 60°)",   30,   60, "#e0f2fe"),
+    ("Torch / Lantern (20 ft)",             20,  360, "#fb923c"),
+    ("Campfire / Brazier (30 ft)",          30,  360, "#f97316"),
+    ("Road Flare (40 ft)",                  40,  360, "#ef4444"),
+]
 
 
 def level_for_zoom(z):

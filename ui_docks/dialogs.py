@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QVBoxLayout,
 )
 from core.config import (
-    BUILDING_KINDS, STATUS_COLORS, BASE_DIR, TOKENS_DIR,
+    BUILDING_KINDS, LIGHT_PRESETS, STATUS_COLORS, BASE_DIR, TOKENS_DIR,
     swatch, auto_initials,
 )
 from core.rulesets import RulesetManager
@@ -20,6 +20,7 @@ class TokenDialog(QDialog):
         self.setMinimumWidth(400)
         self.color = QColor(props["color"])
         self.aura_color = QColor(props.get("aura_color", "#3b82f6"))
+        self.light_color = QColor(props.get("light_color", "#fef08a"))
         self.image_path = props.get("image_path", "")
         self.ruleset_manager = getattr(parent, "ruleset_manager", None) or RulesetManager()
         self.existing_profile = props.get("profile", {})
@@ -91,6 +92,41 @@ class TokenDialog(QDialog):
         aura_row.addWidget(self.aura_btn)
         form.addRow("Aura radius", aura_row)
 
+        # Dynamic Light Source / Directional Flashlight Controls
+        self.light_preset = QComboBox()
+        self.light_preset.addItem("Custom / Keep Current", None)
+        for lbl, lft, lcone, lcol in LIGHT_PRESETS:
+            self.light_preset.addItem(lbl, (lft, lcone, lcol))
+        self.light_preset.currentIndexChanged.connect(self._apply_light_preset)
+        form.addRow("Light preset", self.light_preset)
+
+        lrow = QHBoxLayout()
+        self.light_spin = QSpinBox()
+        self.light_spin.setRange(0, 300)
+        self.light_spin.setSingleStep(5)
+        self.light_spin.setSuffix(" ft")
+        self.light_spin.setValue(int(props.get("light_ft", 0) or 0))
+        self.cone_spin = QSpinBox()
+        self.cone_spin.setRange(15, 360)
+        self.cone_spin.setSingleStep(15)
+        self.cone_spin.setSuffix("°")
+        self.cone_spin.setValue(int(props.get("light_cone", 360) or 360))
+        self.facing_spin = QSpinBox()
+        self.facing_spin.setRange(0, 359)
+        self.facing_spin.setSingleStep(15)
+        self.facing_spin.setWrapping(True)
+        self.facing_spin.setSuffix("°")
+        self.facing_spin.setValue(int(round(float(props.get("facing", 0.0) or 0.0))) % 360)
+        self.light_btn = QPushButton()
+        self.light_btn.setFixedWidth(36)
+        swatch(self.light_btn, self.light_color)
+        self.light_btn.clicked.connect(self.pick_light_color)
+        lrow.addWidget(self.light_spin)
+        lrow.addWidget(self.cone_spin)
+        lrow.addWidget(self.facing_spin)
+        lrow.addWidget(self.light_btn)
+        form.addRow("Light / Cone / Aim", lrow)
+
         form.addRow(QLabel("<b>Status Conditions</b>"))
         self.status_checks = {}
         cur_statuses = set(props.get("statuses", []))
@@ -161,6 +197,22 @@ class TokenDialog(QDialog):
         self.image_path = ""
         self.img_label.setText("(initials)")
 
+    def _apply_light_preset(self, idx):
+        data = self.light_preset.itemData(idx)
+        if not data:
+            return
+        lft, lcone, lcol = data
+        self.light_spin.setValue(lft)
+        self.cone_spin.setValue(lcone)
+        self.light_color = QColor(lcol)
+        swatch(self.light_btn, self.light_color)
+
+    def pick_light_color(self):
+        c = QColorDialog.getColor(self.light_color, self, "Light color")
+        if c.isValid():
+            self.light_color = c
+            swatch(self.light_btn, c)
+
     def result_props(self):
         name = self.name.text().strip()
         selected_opt = self.opt_combo.currentData()
@@ -171,6 +223,8 @@ class TokenDialog(QDialog):
                 "player": self.player.isChecked(), "vision_mod": self.mod.value(),
                 "statuses": [k for k, cb in self.status_checks.items() if cb.isChecked()],
                 "aura_ft": self.aura_spin.value(), "aura_color": self.aura_color.name(),
+                "light_ft": self.light_spin.value(), "light_cone": self.cone_spin.value(),
+                "facing": float(self.facing_spin.value()), "light_color": self.light_color.name(),
                 "image_path": self.image_path,
                 "ruleset": self.sys_combo.currentText(),
                 "category": self.cat_combo.currentText(),
@@ -246,7 +300,13 @@ class GenerateDialog(QDialog):
         row.addWidget(self.seed)
         row.addWidget(rnd)
         self.layout_combo = QComboBox()
-        self.layout_combo.addItems(["Coastal & Mountain Ridge", "Varied (changes with seed)"])
+        self.layout_combo.addItems([
+            "Coastal & Mountain Ridge",
+            "Varied (Auto by Seed: Valley / Lakes / Islands)",
+            "Inland River Valley",
+            "Highland & Glacial Lakes",
+            "Coast & Islands",
+        ])
         self.size_combo = QComboBox()
         self.size_combo.addItems([name for name, _w, _h in self.SIZES])
         self.size_combo.setCurrentIndex(1)
@@ -283,7 +343,9 @@ class GenerateDialog(QDialog):
     def options(self):
         _name, wmi, hmi = self.SIZES[self.size_combo.currentIndex()]
         genre = self.GENRES[self.genre_combo.currentIndex()][1]
-        return {"seed": self.seed.value(), "layout": "washington" if self.layout_combo.currentIndex() == 0 else "varied",
+        layouts = ("washington", "varied", "inland_river_valley", "highland_lakes", "coast_islands")
+        layout = layouts[self.layout_combo.currentIndex()] if 0 <= self.layout_combo.currentIndex() < len(layouts) else "washington"
+        return {"seed": self.seed.value(), "layout": layout,
                 "width_mi": wmi, "height_mi": hmi, "density": self.density.currentIndex(),
                 "genre": genre, "zombies": {k: cb.isChecked() for k, cb in self.checks.items()}}
 

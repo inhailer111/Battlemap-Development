@@ -11,6 +11,7 @@ class Snap:
     dragging = False   # true only while the mouse is dragging items in Select mode
     grid_type = "square"  # "square", "hex_pointy", "hex_flat", "none"
     diag_rule = "5e"      # "5e" (Chebyshev), "pf" (1-2-1-2 alternating), "euclidean"
+    unit = "feet"         # "feet" (5 ft/sq) or "inches" (1"/sq for wargames)
 
 
 def level_for_zoom(z):
@@ -20,9 +21,15 @@ def level_for_zoom(z):
     return len(LEVELS) - 1
 
 
+def fmt_distance(dist_ft: float) -> str:
+    if Snap.unit == "inches":
+        inches = dist_ft / 5.0
+        return f'{inches:.1f}"' if abs(inches - round(inches)) > 0.05 else f'{round(inches)}"'
+    return f"{dist_ft / 5280:.1f} mi" if dist_ft >= 2640 else f"{dist_ft:,.0f} ft"
+
+
 def fmt_len(units):
-    ft = units / UNITS_PER_FT
-    return f"{ft / 5280:.1f} mi" if ft >= 2640 else f"{ft:,.0f} ft"
+    return fmt_distance(units / UNITS_PER_FT)
 
 
 def measure_distance_ft(a, b):

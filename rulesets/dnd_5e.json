@@ -1,141 +1,139 @@
 {
-  "system_name": "D&D 5e (SRD)",
+  "system_name": "D&D 5e (SRD 5.1)",
   "version": "5.1",
+  "license": "CC-BY-4.0 (Systems Reference Document 5.1, Wizards of the Coast LLC)",
   "mechanics": {
+    "grid_type": "square",
     "movement_unit": "feet",
     "diagonal_rule": "5e",
-    "dice_engine": "1d20"
+    "dice_engine": "1d20",
+    "day_vision_ft": 120,
+    "night_vision_ft": 60
+  },
+  "clock": {
+    "name": "Adventure Watch & Rest Clock",
+    "step_label": "+1 Watch (4h)",
+    "default_index": 1,
+    "blocks": [
+      {"range": "00:00 – 04:00", "label": "Deep Watch (Long Rest)", "night": true},
+      {"range": "04:00 – 08:00", "label": "Dawn / Break Camp", "night": false},
+      {"range": "08:00 – 12:00", "label": "Morning Travel", "night": false},
+      {"range": "12:00 – 16:00", "label": "Afternoon / Short Rest", "night": false},
+      {"range": "16:00 – 20:00", "label": "Dusk / Make Camp", "night": true},
+      {"range": "20:00 – 24:00", "label": "First Watch", "night": true}
+    ]
+  },
+  "status_rings": {
+    "Bloodied": "#ef4444",
+    "Poisoned": "#22c55e",
+    "Stunned": "#eab308",
+    "Prone": "#a855f7",
+    "Concentrating": "#3b82f6",
+    "Hidden": "#9ca3af"
+  },
+  "character_sheet": {
+    "layout": "dnd5e",
+    "abilities": [
+      {"key": "str", "label": "STR", "name": "Strength", "default": 10},
+      {"key": "dex", "label": "DEX", "name": "Dexterity", "default": 10},
+      {"key": "con", "label": "CON", "name": "Constitution", "default": 10},
+      {"key": "int", "label": "INT", "name": "Intelligence", "default": 10},
+      {"key": "wis", "label": "WIS", "name": "Wisdom", "default": 10},
+      {"key": "cha", "label": "CHA", "name": "Charisma", "default": 10}
+    ],
+    "spell_slot_levels": 5
   },
   "character_options": {
     "classes": [
-      {
-        "name": "Barbarian",
-        "hit_die": "d12",
-        "starting_gear": [
-          "Greataxe",
-          "Handaxes"
-        ]
-      },
-      {
-        "name": "Bard",
-        "hit_die": "d8",
-        "starting_gear": [
-          "Rapier",
-          "Lute"
-        ]
-      },
-      {
-        "name": "Cleric",
-        "hit_die": "d8",
-        "starting_gear": [
-          "Mace",
-          "Scale Mail",
-          "Shield"
-        ]
-      },
-      {
-        "name": "Fighter",
-        "hit_die": "d10",
-        "starting_gear": [
-          "Chain Mail",
-          "Longsword",
-          "Shield"
-        ]
-      },
-      {
-        "name": "Monk",
-        "hit_die": "d8",
-        "starting_gear": [
-          "Shortsword",
-          "Darts"
-        ]
-      },
-      {
-        "name": "Paladin",
-        "hit_die": "d10",
-        "starting_gear": [
-          "Longsword",
-          "Shield",
-          "Chain Mail"
-        ]
-      },
-      {
-        "name": "Ranger",
-        "hit_die": "d10",
-        "starting_gear": [
-          "Scale Mail",
-          "Shortswords",
-          "Longbow"
-        ]
-      },
-      {
-        "name": "Rogue",
-        "hit_die": "d8",
-        "starting_gear": [
-          "Rapier",
-          "Shortbow",
-          "Thieves' Tools"
-        ]
-      },
-      {
-        "name": "Wizard",
-        "hit_die": "d6",
-        "starting_gear": [
-          "Quarterstaff",
-          "Spellbook"
-        ]
-      }
+      {"name": "Barbarian", "hit_die": "d12", "starting_gear": ["Greataxe (1d12)", "2 Handaxes (1d6)", "Explorer's Pack"]},
+      {"name": "Bard", "hit_die": "d8", "starting_gear": ["Rapier (1d8)", "Leather Armor (AC 11+DEX)", "Lute"]},
+      {"name": "Cleric", "hit_die": "d8", "starting_gear": ["Mace (1d6)", "Scale Mail (AC 14+DEX max 2)", "Shield (+2 AC)"]},
+      {"name": "Druid", "hit_die": "d8", "starting_gear": ["Quarterstaff (1d6)", "Leather Armor", "Druidic Focus"]},
+      {"name": "Fighter", "hit_die": "d10", "starting_gear": ["Longsword (1d8)", "Chain Mail (AC 16)", "Shield (+2 AC)"]},
+      {"name": "Monk", "hit_die": "d8", "starting_gear": ["Shortsword (1d6)", "10 Darts (1d4)", "Unarmored (10+DEX+WIS)"]},
+      {"name": "Paladin", "hit_die": "d10", "starting_gear": ["Longsword (1d8)", "Chain Mail (AC 16)", "Shield (+2 AC)"]},
+      {"name": "Ranger", "hit_die": "d10", "starting_gear": ["Longbow (1d8)", "2 Shortswords (1d6)", "Scale Mail"]},
+      {"name": "Rogue", "hit_die": "d8", "starting_gear": ["Rapier (1d8)", "Shortbow (1d6)", "Leather Armor", "Thieves' Tools"]},
+      {"name": "Sorcerer", "hit_die": "d6", "starting_gear": ["Light Crossbow (1d8)", "2 Daggers (1d4)", "Arcane Focus"]},
+      {"name": "Warlock", "hit_die": "d8", "starting_gear": ["Light Crossbow (1d8)", "Leather Armor", "Arcane Focus"]},
+      {"name": "Wizard", "hit_die": "d6", "starting_gear": ["Quarterstaff (1d6)", "Spellbook", "Component Pouch"]}
     ],
     "backgrounds": [
-      {
-        "name": "Acolyte",
-        "skill_proficiencies": [
-          "Insight",
-          "Religion"
-        ]
-      },
-      {
-        "name": "Criminal",
-        "skill_proficiencies": [
-          "Deception",
-          "Stealth"
-        ]
-      },
-      {
-        "name": "Folk Hero",
-        "skill_proficiencies": [
-          "Animal Handling",
-          "Survival"
-        ]
-      },
-      {
-        "name": "Noble",
-        "skill_proficiencies": [
-          "History",
-          "Persuasion"
-        ]
-      },
-      {
-        "name": "Outlander",
-        "skill_proficiencies": [
-          "Athletics",
-          "Survival"
-        ]
-      },
-      {
-        "name": "Sage",
-        "skill_proficiencies": [
-          "Arcana",
-          "History"
-        ]
-      },
-      {
-        "name": "Soldier",
-        "skill_proficiencies": [
-          "Athletics",
-          "Intimidation"
-        ]
-      }
+      {"name": "Acolyte", "skill_proficiencies": ["Insight", "Religion"]},
+      {"name": "Criminal", "skill_proficiencies": ["Deception", "Stealth"]},
+      {"name": "Folk Hero", "skill_proficiencies": ["Animal Handling", "Survival"]},
+      {"name": "Noble", "skill_proficiencies": ["History", "Persuasion"]},
+      {"name": "Outlander", "skill_proficiencies": ["Athletics", "Survival"]},
+      {"name": "Sage", "skill_proficiencies": ["Arcana", "History"]},
+      {"name": "Soldier", "skill_proficiencies": ["Athletics", "Intimidation"]}
     ]
-  }
+  },
+  "quick_rules": [
+    {"title": "Core d20 Roll", "text": "Roll 1d20 + Ability Modifier + Proficiency Bonus (if proficient) >= Target DC or AC. Natural 20 on an attack is a Critical Hit (roll damage dice twice); Natural 1 always misses."},
+    {"title": "Advantage / Disadvantage", "text": "Roll 2d20 and take the higher (Advantage) or lower (Disadvantage). Multiple sources never stack; Advantage and Disadvantage cancel each other out."},
+    {"title": "Turn Economy", "text": "Each turn: 1 Movement (usually 30 ft / 6 sq), 1 Action (Attack, Cast a Spell, Dash, Disengage, Dodge, Help, Hide, Ready, Search), 1 Bonus Action (if granted), and 1 Reaction per round."},
+    {"title": "Cover", "text": "Half Cover: +2 AC & DEX saves. Three-Quarters Cover: +5 AC & DEX saves. Total Cover: cannot be targeted directly."},
+    {"title": "Death Saves & Resting", "text": "At 0 HP, roll 1d20 at start of turn: 10+ = 1 Success (Nat 20 = regain 1 HP), 9- = 1 Failure (Nat 1 = 2 Failures). 3 Successes = Stable; 3 Failures = Dead. Short Rest (1h): spend Hit Dice. Long Rest (8h): full HP & spell slots."}
+  ],
+  "conditions": [
+    {"name": "Blinded", "effect": "Can't see; auto-fail sight checks. Attacks against you have Advantage; your attacks have Disadvantage."},
+    {"name": "Charmed", "effect": "Can't attack or target the charmer with harmful effects; charmer has Advantage on social checks."},
+    {"name": "Frightened", "effect": "Disadvantage on checks & attacks while source is in sight; can't willingly move closer to source."},
+    {"name": "Grappled", "effect": "Speed becomes 0. Ends if grappler is incapacitated or moved out of reach."},
+    {"name": "Paralyzed", "effect": "Incapacitated, auto-fail STR/DEX saves, attacks against have Advantage, hits within 5 ft are Crits."},
+    {"name": "Poisoned", "effect": "Disadvantage on attack rolls and ability checks."},
+    {"name": "Prone", "effect": "Must crawl (half speed) or spend half movement to stand. Disadvantage on attacks; melee attacks within 5 ft have Advantage, ranged attacks have Disadvantage."},
+    {"name": "Restrained", "effect": "Speed 0, attacks against have Advantage, your attacks & DEX saves have Disadvantage."},
+    {"name": "Stunned", "effect": "Incapacitated, can't move, auto-fail STR & DEX saves, attacks against have Advantage."}
+  ],
+  "reference_items": [
+    {"name": "Dagger", "detail": "1d4 piercing · Finesse, Light, Thrown (20/60)"},
+    {"name": "Shortsword / Scimitar", "detail": "1d6 piercing/slashing · Finesse, Light"},
+    {"name": "Longsword / Battleaxe", "detail": "1d8 slashing · Versatile (1d10)"},
+    {"name": "Greatsword / Greataxe", "detail": "2d6 / 1d12 slashing · Heavy, Two-Handed"},
+    {"name": "Shortbow / Longbow", "detail": "1d6 (80/320) / 1d8 (150/600) piercing"},
+    {"name": "Cure Wounds (Lv1)", "detail": "Touch · Heal 1d8 + spellcasting mod"},
+    {"name": "Magic Missile (Lv1)", "detail": "120 ft · 3 darts, each auto-hits for 1d4+1 force"},
+    {"name": "Fireball (Lv3)", "detail": "150 ft, 20 ft radius · DEX save or 8d6 fire (half on save)"}
+  ],
+  "custom_tables": [
+    {
+      "id": "random_encounter",
+      "name": "Wilderness / Dungeon Encounter (d12)",
+      "die": "1d12",
+      "rows": [
+        [1, 3, "Quiet Passage", "No hostiles — discover old tracks, scorch marks, or a sheltered campsite."],
+        [4, 5, "Goblin Scouts (1d4+1)", "Ambush from cover; one carries a crude map to a nearby camp."],
+        [6, 7, "Wandering Bandits (1d4+2)", "Demand a toll before drawing steel; willing to parley if outmatched."],
+        [8, 9, "Undead Patrol (1d6 Skeletons)", "Risen guardians patrolling an ancient shrine or crypt corridor."],
+        [10, 11, "Hungry Beast (Owlbear / Dire Wolves)", "Stalking prey; retreats if reduced below half HP."],
+        [12, 12, "Rare Omen / Traveling Merchant", "Mysterious peddler offering 1d4 potions and rumors of treasure."]
+      ]
+    },
+    {
+      "id": "treasure_hoard",
+      "name": "Quick Loot & Treasure Chest (d10)",
+      "die": "1d10",
+      "rows": [
+        [1, 3, "Coin Pouch", "3d10 silver pieces and 1d6 gold pieces + basic adventuring supplies."],
+        [4, 6, "Art & Gems", "2d6×10 gp in coins plus a gemstone worth 50 gp."],
+        [7, 8, "Healing Supplies", "1d2 Potions of Healing (2d4+2 HP) and an Antitoxin vial."],
+        [9, 9, "Spell Scroll", "Random Lv 1–2 utility or combat spell scroll in a bone tube."],
+        [10, 10, "Uncommon Magic Item", "+1 Weapon, Cloak of Protection, or Bag of Holding."]
+      ]
+    },
+    {
+      "id": "tavern_rumor",
+      "name": "Tavern / NPC Hook (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 1, "Missing Caravan", "Merchant guild offers 150 gp to recover a supply wagon lost on the North Road."],
+        [2, 2, "Haunted Crypt", "Strange lights and bells ring from the old abbey at midnight."],
+        [3, 3, "Bounty Board", "A notorious bandit captain was spotted drinking two towns over."],
+        [4, 4, "Sunken Ruins", "Floodwaters receded, exposing a stone doorway with arcane runes."],
+        [5, 5, "Cursed Heirloom", "A local noble secretly begs the party to break a minor family curse."],
+        [6, 6, "Rival Adventurers", "Another party boasts of finding a dragon's old lair nearby."]
+      ]
+    }
+  ]
 }

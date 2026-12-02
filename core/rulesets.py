@@ -137,6 +137,29 @@ class RulesetManager:
             return profile["character_options"].get(option_type, [])
         return []
 
+    def get_sheet_schema(self, system_name: str = None) -> dict:
+        profile = self.loaded_profiles.get(system_name) if system_name else self.get_active_profile()
+        if isinstance(profile, dict) and isinstance(profile.get("character_sheet"), dict):
+            return profile["character_sheet"]
+        sys_low = str((profile or {}).get("system_name", system_name or "")).lower()
+        if "contagion" in sys_low:
+            return {"layout": "contagion"}
+        if "5e" in sys_low or "d&d" in sys_low or "dnd" in sys_low:
+            return {"layout": "dnd5e"}
+        if "one-page" in sys_low or "opr" in sys_low:
+            return {"layout": "opr"}
+        if "pathfinder" in sys_low or "pf2" in sys_low:
+            return {"layout": "pf2e"}
+        if "brp" in sys_low or "d100" in sys_low or "cthulhu" in sys_low:
+            return {"layout": "brp"}
+        return {"layout": "generic"}
+
+    def get_dice_rules(self, system_name: str = None) -> dict:
+        profile = self.loaded_profiles.get(system_name) if system_name else self.get_active_profile()
+        if isinstance(profile, dict) and isinstance(profile.get("dice_rules"), dict):
+            return profile["dice_rules"]
+        return {}
+
 
 class RulesetSettingsDialog(QDialog):
     def __init__(self, ruleset_manager, parent=None):

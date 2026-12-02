@@ -1,0 +1,100 @@
+{
+  "system_name": "One-Page Wargame (OPR Style)",
+  "version": "1.0",
+  "license": "Original One-Page Skirmish & Battle Ruleset compatible with OnePageRules core d6 mechanics (Community Non-Commercial Use)",
+  "mechanics": {
+    "grid_type": "none",
+    "movement_unit": "inches",
+    "diagonal_rule": "euclidean",
+    "dice_engine": "d6_target",
+    "day_vision_ft": 300,
+    "night_vision_ft": 180
+  },
+  "clock": {
+    "name": "Battle Round Tracker",
+    "step_label": "+1 Round",
+    "default_index": 0,
+    "blocks": [
+      {"range": "Round 1", "label": "Deployment & First Contact", "night": false},
+      {"range": "Round 2", "label": "Midfield Clash (Ambush Arrives)", "night": false},
+      {"range": "Round 3", "label": "Decisive Push", "night": false},
+      {"range": "Round 4", "label": "Final Objective Scoring", "night": false},
+      {"range": "Round 5", "label": "Sudden Death / Overtime", "night": true},
+      {"range": "Round 6", "label": "Nightfall Withdrawal", "night": true}
+    ]
+  },
+  "status_rings": {
+    "Activated": "#3b82f6",
+    "Shaken": "#eab308",
+    "Fatigued": "#f97316",
+    "Pinned": "#ef4444",
+    "Stealth": "#9ca3af",
+    "Buffed": "#22c55e"
+  },
+  "character_sheet": {
+    "layout": "opr",
+    "default_quality": 4,
+    "default_defense": 4,
+    "default_tough": 1
+  },
+  "character_options": {
+    "unit_types": [
+      {"name": "Battle Brothers (5)", "quality": 3, "defense": 3, "tough": 1, "models": 5, "weapons": [{"name": "Heavy Rifles", "range": "24\"", "attacks": 5, "ap": 1, "special": ""}], "special": "Fearless"},
+      {"name": "Infantry Squad (10)", "quality": 5, "defense": 5, "tough": 1, "models": 10, "weapons": [{"name": "Rifles", "range": "24\"", "attacks": 10, "ap": 0, "special": ""}], "special": ""},
+      {"name": "Assault Squad (5)", "quality": 3, "defense": 3, "tough": 1, "models": 5, "weapons": [{"name": "Pistols", "range": "12\"", "attacks": 5, "ap": 0, "special": ""}, {"name": "Chain Blades", "range": "Melee", "attacks": 10, "ap": 1, "special": ""}], "special": "Ambush, Flying"},
+      {"name": "Hero / Captain (1)", "quality": 3, "defense": 3, "tough": 3, "models": 1, "weapons": [{"name": "Master Blade", "range": "Melee", "attacks": 3, "ap": 2, "special": "Deadly(3)"}], "special": "Hero, Tough(3)"},
+      {"name": "Light Walker (1)", "quality": 3, "defense": 2, "tough": 6, "models": 1, "weapons": [{"name": "Autocannon", "range": "36\"", "attacks": 4, "ap": 2, "special": ""}, {"name": "Stomp", "range": "Melee", "attacks": 2, "ap": 1, "special": ""}], "special": "Fear(1), Tough(6)"},
+      {"name": "Heavy Tank (1)", "quality": 4, "defense": 2, "tough": 12, "models": 1, "weapons": [{"name": "Battle Cannon", "range": "36\"", "attacks": 1, "ap": 2, "special": "Blast(3)"}, {"name": "Heavy MG", "range": "30\"", "attacks": 3, "ap": 1, "special": ""}], "special": "Impact(6), Tough(12)"}
+    ]
+  },
+  "quick_rules": [
+    {"title": "Alternating Activations", "text": "Players alternate activating 1 unactivated unit at a time until all units have acted. Each unit chooses 1 action: Hold (0\", shoot), Advance (6\", shoot), Rush (12\", no shoot), or Charge (12\" into melee)."},
+    {"title": "Quality Tests & Shooting", "text": "Roll 1d6 per weapon Attack. Each die >= Unit Quality (Qua) is a Hit! (Unmodified 6 always succeeds; 1 always fails.)"},
+    {"title": "Defense Saves & AP", "text": "Defender rolls 1d6 per Hit, subtracting weapon AP from each die. Each modified die >= Unit Defense (Def) blocks the hit; each failed save deals 1 wound."},
+    {"title": "Melee & Fatigue", "text": "Charging units fight first; target may strike back. After fighting once in a round, a unit is Fatigued and only hits on unmodified 6s in melee for the rest of the round."},
+    {"title": "Morale & Shaken", "text": "Units reduced to half models (or losing melee) take a Quality test. If failed, unit becomes Shaken (auto-fails morale, counts as Fatigued; spend a full activation Idle to recover)."}
+  ],
+  "conditions": [
+    {"name": "Activated", "effect": "Unit has already acted this round."},
+    {"name": "Shaken", "effect": "Must spend next activation doing nothing to recover; counts as Fatigued and cannot hold objectives."},
+    {"name": "Fatigued", "effect": "Only hits on unmodified 6s in melee until end of round."},
+    {"name": "Cover Terrain", "effect": "+1 to Defense rolls against shooting attacks."},
+    {"name": "Difficult Terrain", "effect": "Max movement through terrain is 6\"."},
+    {"name": "Dangerous Terrain", "effect": "Roll 1d6 per model entering: on a 1, take 1 automatic wound."}
+  ],
+  "reference_items": [
+    {"name": "AP(X)", "detail": "Target gets -X to Defense rolls against hits from this weapon."},
+    {"name": "Blast(X)", "detail": "Each hit multiplies by X (max = models in target unit)."},
+    {"name": "Deadly(X)", "detail": "Each unsaved wound multiplies to X wounds on a single Tough model."},
+    {"name": "Fast", "detail": "Moves +2\" when Advancing and +4\" when Rushing/Charging."},
+    {"name": "Fearless", "detail": "When failing a morale test, roll 1d6: on 4+ it counts as passed."},
+    {"name": "Furious", "detail": "Unmodified 6s to hit on the Charge generate +1 extra hit."},
+    {"name": "Rending", "detail": "Unmodified 6s to hit gain AP(+4) and ignore Regeneration."},
+    {"name": "Tough(X)", "detail": "Model must take X wounds before being removed."}
+  ],
+  "custom_tables": [
+    {
+      "id": "battlefield_event",
+      "name": "Random Battlefield Event (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 1, "Artillery Barrage", "Pick a random objective: all units within 6\" take 1d3 hits (AP 1)."],
+        [2, 2, "Heavy Fog / Smoke", "All shooting beyond 18\" takes -1 to hit this round."],
+        [3, 3, "Supply Drop", "A bonus objective crate lands at map center (worth +1 VP if held)."],
+        [4, 4, "Comms Jamming", "No Ambush units may deploy this round; re-roll failed morale is disabled."],
+        [5, 5, "Battlefield Surge", "Every unit gains +2\" movement when Advancing or Charging this round."],
+        [6, 6, "Clear Skies", "Standard battlefield conditions — no special modifiers."]
+      ]
+    },
+    {
+      "id": "mission_objective",
+      "name": "Quick Mission Scenario (d6)",
+      "die": "1d6",
+      "rows": [
+        [1, 2, "Seize & Hold (3 Objectives)", "Place 3 objectives across centerline; score at end of Round 4."],
+        [3, 4, "King of the Hill", "Single high-value central objective worth 3 VP; flanking zones worth 1 VP."],
+        [5, 6, "Relic Extraction", "Units may pick up the central relic (moves at max 6\") and carry it to their edge."]
+      ]
+    }
+  ]
+}

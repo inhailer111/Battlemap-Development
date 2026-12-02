@@ -1,12 +1,8 @@
 import math
-<<<<<<< HEAD
-from PySide6.QtCore import Qt, QRectF, QLineF, QTimer
-from PySide6.QtGui import QGuiApplication, QPainter
-=======
 import random
+import time
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
 from PySide6.QtGui import QGuiApplication
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from core.config import (
     UNITS_PER_FT, CELL, LEVELS, JUMP_PX, Zoom, Tokens,
@@ -22,7 +18,8 @@ from map_canvas.vision import (
 from map_canvas.world_assets import (
     DETAIL_ZOOM, ENEMY_LOOK, Atlas, _PROP_FT_SOURCE, _QPATHS,
 )
-from map_canvas.views import PlayerWindow
+from map_canvas.overlays import add_ping, has_active_pings, GenerateInteriorCommand
+from ui_docks.player_window import PlayerWindow
 from ui_docks.dialogs import GenerateDialog, DungeonDialog
 
 
@@ -38,47 +35,147 @@ class SessionControllerMixin:
         self.detail_timer.setSingleShot(True)
         self.detail_timer.setInterval(120)
         self.detail_timer.timeout.connect(self.run_detail)
+        self.ping_timer = QTimer(self)
+        self.ping_timer.setInterval(33)
+        self.ping_timer.timeout.connect(self._tick_pings)
         self.scene.changed.connect(self.schedule_vision)
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.ready = True
         self.on_selection_changed()
         self.schedule_vision()
 
+    def trigger_ping(self, scene_pt, color="#38bdf8", label=""):
+        add_ping(scene_pt, color=color, label=label)
+        if hasattr(self, "ping_timer") and not self.ping_timer.isActive():
+            self.ping_timer.start()
+        self.refresh_views()
+
+    def _tick_pings(self):
+        if has_active_pings():
+            self.refresh_views()
+        else:
+            self.ping_timer.stop()
+            self.refresh_views()
+
     def schedule_vision(self, *_):
+        if getattr(self, "_batch_adding", False):
+            return
         if not self.vision_timer.isActive():
             self.vision_timer.start()
 
+    def _has_clear_sightline(self, start_pt: QPointF, end_pt: QPointF, ignore_items: set) -> bool:
+        ray = QLineF(start_pt, end_pt)
+        if ray.length() <= 1e-3:
+            return True
+        ray_rect = QRectF(start_pt, end_pt).normalized().adjusted(-12.0, -12.0, 12.0, 12.0)
+        for it in self.scene.items(ray_rect):
+            if it in ignore_items:
+                continue
+            if isinstance(it, DoorWallItem):
+                if not it.blocks_vision():
+                    continue
+                pts = getattr(it, "pts", None)
+                if pts and len(pts) >= 2:
+                    pos = it.pos()
+                    for i in range(len(pts) - 1):
+                        seg = QLineF(pts[i] + pos, pts[i + 1] + pos)
+                        if ray.intersects(seg)[0] == QLineF.IntersectionType.BoundedIntersection:
+                            return False
+                elif it.sceneBoundingRect().intersects(ray_rect):
+                    return False
+            else:
+                cls_name = type(it).__name__
+                if "Wall" in cls_name and not isinstance(it, BuildingItem):
+                    line_fn = getattr(it, "line", None)
+                    if callable(line_fn):
+                        seg = line_fn()
+                        if ray.intersects(seg)[0] == QLineF.IntersectionType.BoundedIntersection:
+                            return False
+                    elif it.sceneBoundingRect().intersects(ray_rect):
+                        return False
+        return True
+
     def check_building_interiors(self):
         player_toks = [it for it in self.scene.items() if isinstance(it, TokenItem) and it.player]
-        buildings = [it for it in self.scene.items() if isinstance(it, BuildingItem)]
-<<<<<<< HEAD
-        windows = [it for it in self.scene.items() if isinstance(it, DoorWallItem) and it.is_window]
-        for b in buildings:
-            brect = QRectF(b.pos().x(), b.pos().y(), b.w, b.h)
-            inside = any(brect.contains(t.center()) for t in player_toks)
-            if not inside and windows:
-                peek_zone = brect.adjusted(-10 * UNITS_PER_FT, -10 * UNITS_PER_FT,
-                                           10 * UNITS_PER_FT, 10 * UNITS_PER_FT)
-                for win in windows:
-                    wrect = win.sceneBoundingRect().adjusted(-15, -15, 15, 15)
-                    if peek_zone.intersects(wrect) and any(
-                        QLineF(t.center(), wrect.center()).length() <= 12 * UNITS_PER_FT for t in player_toks
-                    ):
+        prev_inside = getattr(self, "_inside_buildings", set())
+        if not player_toks:
+            for b in list(prev_inside):
+                try:
+                    if b.scene() is self.scene and b.has_player_inside:
+                        b.has_player_inside = False
+                        b.update()
+                except RuntimeError:
+                    pass
+            self._inside_buildings = set()
+            return
+
+        max_peek_dist = 14.0 * UNITS_PER_FT
+        pad = max_peek_dist + 160.0
+        # Spatial BSP-tree queries around each player token only!
+        candidate_buildings = set()
+        candidate_openings = set()
+        for tok in player_toks:
+            t_pos = tok.center() if hasattr(tok, "center") else tok.scenePos()
+            qrect = QRectF(t_pos.x() - pad, t_pos.y() - pad, pad * 2.0, pad * 2.0)
+            for it in self.scene.items(qrect):
+                if isinstance(it, BuildingItem):
+                    candidate_buildings.add(it)
+                elif isinstance(it, DoorWallItem) and not it.blocks_vision():
+                    candidate_openings.add(it)
+
+        # Also check any previously-open building so it closes cleanly when players walk away
+        check_set = candidate_buildings | prev_inside
+        new_inside = set()
+        for b in check_set:
+            try:
+                if b.scene() is not self.scene:
+                    continue
+            except RuntimeError:
+                continue
+            brect = b.sceneBoundingRect()
+            b_center = brect.center()
+            inside = False
+            can_see_in = False
+
+            if b in candidate_buildings:
+                for tok in player_toks:
+                    t_pos = tok.center() if hasattr(tok, "center") else tok.scenePos()
+                    if b.contains_scene_point(t_pos):
                         inside = True
+                        can_see_in = True
                         break
-=======
-        for b in buildings:
-            brect = QRectF(b.pos().x(), b.pos().y(), b.w, b.h)
-            inside = any(brect.contains(t.center()) for t in player_toks)
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
-            if inside != b.has_player_inside:
-                b.has_player_inside = inside
+
+                    for op in candidate_openings:
+                        orect = op.sceneBoundingRect()
+                        if not brect.adjusted(-24, -24, 24, 24).intersects(orect):
+                            continue
+                        op_center = orect.center()
+                        dist = QLineF(t_pos, op_center).length()
+                        if dist > max_peek_dist:
+                            continue
+                        dir_vec = op_center - t_pos
+                        ray_len = max(1.0, dist)
+                        aim_pt = QPointF(
+                            op_center.x() + (dir_vec.x() / ray_len) * (3.0 * UNITS_PER_FT),
+                            op_center.y() + (dir_vec.y() / ray_len) * (3.0 * UNITS_PER_FT),
+                        )
+                        if not brect.contains(aim_pt):
+                            aim_pt = b_center
+                        if self._has_clear_sightline(t_pos, aim_pt, {tok, op}):
+                            can_see_in = True
+                            break
+                    if can_see_in:
+                        break
+
+            if can_see_in:
+                new_inside.add(b)
+            if can_see_in != b.has_player_inside:
+                b.has_player_inside = can_see_in
                 b.update()
             if inside and not b.interior_done:
                 self.populate_building_interior(b, force=False)
+        self._inside_buildings = new_inside
 
-<<<<<<< HEAD
-=======
     def _fallback_interior_specs(self, b, seed, genre):
         bx_ft = b.pos().x() / UNITS_PER_FT
         by_ft = b.pos().y() / UNITS_PER_FT
@@ -110,29 +207,13 @@ class SessionControllerMixin:
             specs.append({"t": "prop", "kind": pkind, "x": ox, "y": oy, "rot": rot})
         return specs
 
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
-    def populate_building_interior(self, b, force=False):
+    def populate_building_interior(self, b, force=False, undoable=True):
         if b.interior_done and not force:
             return
+        prev_done = bool(b.interior_done)
         b.interior_done = True
         b.has_player_inside = True
         b.update()
-<<<<<<< HEAD
-        if worldgen is None:
-            return
-        seed = Atlas.current.seed if Atlas.current is not None else 42
-        genre = Atlas.current.genre if Atlas.current is not None else "fantasy"
-        specs = worldgen.generate_building_interior(
-            b.pos().x() / UNITS_PER_FT,
-            b.pos().y() / UNITS_PER_FT,
-            b.w / UNITS_PER_FT,
-            b.h / UNITS_PER_FT,
-            b.kind,
-            seed=seed,
-            genre=genre,
-        )
-        self.instantiate(specs, {})
-=======
 
         seed = Atlas.current.seed if Atlas.current is not None else 42
         genre = Atlas.current.genre if Atlas.current is not None else "apocalypse"
@@ -148,6 +229,8 @@ class SessionControllerMixin:
                     b.kind,
                     seed=seed,
                     genre=genre,
+                    force=force,
+                    angle=b.rotation(),
                 )
                 if res:
                     specs = list(res)
@@ -159,11 +242,29 @@ class SessionControllerMixin:
 
         before_items = set(self.scene.items())
         self.instantiate(specs, {})
+        b_floor = getattr(b, "floor", "1F")
+        added = []
         for it in self.scene.items():
-            if it not in before_items and it.zValue() <= b.zValue():
-                it.setZValue(b.zValue() + 2)
+            if it not in before_items:
+                if it.zValue() <= b.zValue():
+                    it.setZValue(b.zValue() + 2)
+                if hasattr(it, "floor"):
+                    it.floor = b_floor
+                added.append(it)
+        if undoable and added and hasattr(self, "undo"):
+            # Detach briefly so GenerateInteriorCommand.redo() cleanly owns the addition on QUndoStack
+            for it in added:
+                if it.scene() is self.scene:
+                    self.scene.removeItem(it)
+            def _after():
+                if hasattr(self, "apply_floor_visibility"):
+                    self.apply_floor_visibility()
+                self.schedule_vision()
+            self.undo.push(GenerateInteriorCommand(self.scene, b, added, prev_done=prev_done, on_change=_after))
+        else:
+            if hasattr(self, "apply_floor_visibility"):
+                self.apply_floor_visibility()
 
->>>>>>> 73a3bee (Modularize battlemap domain folders and update project files)
         self.statusBar().showMessage(f"Generated interior for {b.label or b.kind}.")
 
     def run_vision(self):
@@ -218,6 +319,10 @@ class SessionControllerMixin:
         all_sel_toks = [it for it in self.scene.selectedItems() if isinstance(it, TokenItem)]
         if len(all_sel_toks) == 1:
             self.update_token_perk_preview(all_sel_toks[0])
+        if hasattr(self, "contagion_gm_dock"):
+            sel_blds = [it for it in self.scene.selectedItems() if isinstance(it, BuildingItem)]
+            if len(sel_blds) == 1:
+                self.contagion_gm_dock.sync_selected_building(sel_blds[0])
 
     def on_mod_changed(self, v):
         tok = self.selected_player_token()
@@ -400,8 +505,10 @@ class SessionControllerMixin:
     # ---- the generated state
     def clear_world_caches(self):
         self.view._world_cache = None
+        self.view._cutout_cache = None
         if self.player_win is not None:
             self.player_win.view._world_cache = None
+            self.player_win.view._cutout_cache = None
 
     def generate_state(self):
         if worldgen is None:
@@ -428,8 +535,11 @@ class SessionControllerMixin:
         self.view.fitInView(QRectF(world.x0 * k, world.y0 * k, world.W * k, world.H * k), Qt.KeepAspectRatio)
         self.view.refresh_level()
         st = world.stats()
-        self.statusBar().showMessage(f"Generated {opts['genre']} world: {st['cities']} cities, {st['towns']} towns, "
-                                     f"{st['highways']} main routes.")
+        county_str = f"{st['counties']} counties, " if "counties" in st else ""
+        self.statusBar().showMessage(
+            f"Generated {opts['genre']} world ({opts.get('width_mi', 120)}x{opts.get('height_mi', 80)} mi): "
+            f"{county_str}{st['cities']} cities, {st['towns']} towns, {st['highways']} routes."
+        )
         self.refresh_views()
 
     def generate_dungeon_map(self):
@@ -466,9 +576,16 @@ class SessionControllerMixin:
         if w is None:
             menu.addAction("(generate a world first)").setEnabled(False)
             return
+        style_labels = getattr(worldgen, "COUNTY_STYLE_LABELS", {}).get(getattr(w, "genre", "Contagion"), {})
         places = sorted(w.cities, key=lambda s: -s.radius) + sorted(w.towns, key=lambda s: -s.radius)[:30]
         for st in places:
-            act = menu.addAction(f"{st.name} ({st.kind})")
+            diam_mi = (st.radius * 2.0) / 5280.0
+            c_name = getattr(st, "county_name", "")
+            s_lbl = style_labels.get(getattr(st, "style", ""), getattr(st, "style", ""))
+            meta = f"{st.kind}, {diam_mi:.1f} mi"
+            if c_name:
+                meta = f"{c_name} · {s_lbl} · {diam_mi:.1f} mi"
+            act = menu.addAction(f"{st.name}  ({meta})")
             act.triggered.connect(lambda _=False, s2=st: self.go_to_settlement(s2))
 
     def go_to_settlement(self, st):
@@ -483,56 +600,102 @@ class SessionControllerMixin:
         w = Atlas.current
         if w is None or worldgen is None:
             return
+        done = getattr(w, "done", None)
+        if done is None:
+            done = set()
+            setattr(w, "done", done)
         rects = []
         if Zoom.dm >= DETAIL_ZOOM:
             rects.append(self.view_rect())
         if self.player_win is not None and Zoom.tv >= DETAIL_ZOOM:
             pv = self.player_win.view
             rects.append(pv.mapToScene(pv.viewport().rect()).boundingRect())
-        ch, k, todo = worldgen.CHUNK_FT, UNITS_PER_FT, []
+        if not rects:
+            return
+        ch = getattr(worldgen, "CHUNK_FT", 250)
+        k = UNITS_PER_FT
+        todo_set = set()
+        todo = []
+        centers = [(r.center().x() / k / ch, r.center().y() / k / ch) for r in rects]
         for r in rects:
             for cx in range(math.floor(r.left() / k / ch), math.floor(r.right() / k / ch) + 1):
                 for cy in range(math.floor(r.top() / k / ch), math.floor(r.bottom() / k / ch) + 1):
-                    if (cx, cy) not in w.done and (cx, cy) not in todo:
-                        todo.append((cx, cy))
+                    key = (cx, cy)
+                    if key not in done and key not in todo_set:
+                        todo_set.add(key)
+                        todo.append(key)
+        if not todo:
+            return
+
+        # Prioritize chunks nearest the center of what DM / Players are looking at!
+        todo.sort(key=lambda key: min((key[0] + 0.5 - ccx) ** 2 + (key[1] + 0.5 - ccy) ** 2 for ccx, ccy in centers))
+
+        # Frame-budgeted streaming (<= 16 ms per tick) so zooming/panning never hitches even on low-end devices!
         numbers = {}
-        for key in todo[:6]:
-            self.instantiate(w.plan_chunk(*key), numbers)
-            w.done.add(key)
-        if len(todo) > 6:
-            self.detail_timer.start()
+        t_start = time.perf_counter()
+        loaded = 0
+        self._batch_adding = True
+        try:
+            for key in todo:
+                self.instantiate(w.plan_chunk(*key), numbers)
+                done.add(key)
+                loaded += 1
+                if loaded >= 12 or (time.perf_counter() - t_start) >= 0.016:
+                    break
+        finally:
+            self._batch_adding = False
+
+        if loaded:
+            self.schedule_vision()
+        if loaded < len(todo):
+            self.detail_timer.start(24)
+        else:
+            self.detail_timer.setInterval(120)
 
     def instantiate(self, specs, numbers):
         k = UNITS_PER_FT
-        for sp in specs:
-            t = sp["t"]
-            if t == "road":
-                it = RoadItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp.get("style", "Paved"), sp["width"])
-            elif t == "building":
-                it = BuildingItem(sp["kind"], sp["w"] * k, sp["h"] * k, sp.get("label", ""))
-                it.setPos(sp["x"] * k, sp["y"] * k)
-            elif t == "fence":
-                it = FenceItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp.get("style", "Wood"), 1)
-            elif t == "terrain":
-                it = TerrainItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp["name"], "rect")
-            elif t == "doorwall":
-                it = DoorWallItem([QPointF(x * k, y * k) for x, y in sp["pts"]],
-                                  kind=sp.get("kind", "door"), is_open=sp.get("is_open", False),
-                                  is_door=sp.get("is_door"))
-            elif t == "prop":
-                fw, fh = _PROP_FT_SOURCE.get(sp["kind"], (10.0, 10.0))
-                pw, ph = sp.get("w", fw) * k, sp.get("h", fh) * k
-                it = PropItem(sp["kind"], pw, ph, sp.get("rot", 0))
-                it.setPos(sp["x"] * k - pw / 2, sp["y"] * k - ph / 2)
-            elif t == "token":
-                kind = sp["kind"]
-                color, size = ENEMY_LOOK.get(kind, ("#ef4444", 1))
-                n = numbers.get(kind) or self.next_number(kind)
-                numbers[kind] = n + 1
-                name = f"{kind} {n}"
-                it = TokenItem(name, auto_initials(name), color, size)
-                it.setPos(sp["x"] * k, sp["y"] * k)
-            else:
-                continue
-            self.scene.addItem(it)
+        prev_batch = getattr(self, "_batch_adding", False)
+        self._batch_adding = True
+        try:
+            for sp in specs:
+                t = sp["t"]
+                if t == "road":
+                    it = RoadItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp.get("style", "Paved"), sp["width"])
+                elif t == "building":
+                    it = BuildingItem(
+                        sp["kind"], sp["w"] * k, sp["h"] * k,
+                        sp.get("label", ""), zone=sp.get("zone", ""), angle=sp.get("angle", 0.0),
+                    )
+                    it.setPos(sp["x"] * k, sp["y"] * k)
+                elif t == "fence":
+                    it = FenceItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp.get("style", "Wood"), 1)
+                elif t == "terrain":
+                    it = TerrainItem([QPointF(x * k, y * k) for x, y in sp["pts"]], sp["name"], "rect")
+                elif t == "wall":
+                    it = DoorWallItem([QPointF(x * k, y * k) for x, y in sp["pts"]], kind="wall", is_open=False, is_door=False)
+                elif t == "doorwall":
+                    it = DoorWallItem([QPointF(x * k, y * k) for x, y in sp["pts"]],
+                                      kind=sp.get("kind", "door"), is_open=sp.get("is_open", False),
+                                      is_door=sp.get("is_door"),
+                                      hp_max=sp.get("hp_max", 0), hp_cur=sp.get("hp_cur"))
+                elif t == "prop":
+                    fw, fh = _PROP_FT_SOURCE.get(sp["kind"], (10.0, 10.0))
+                    pw, ph = sp.get("w", fw) * k, sp.get("h", fh) * k
+                    it = PropItem(sp["kind"], pw, ph, sp.get("rot", 0))
+                    it.setPos(sp["x"] * k - pw / 2, sp["y"] * k - ph / 2)
+                elif t == "token":
+                    kind = sp["kind"]
+                    color, size = ENEMY_LOOK.get(kind, ("#ef4444", 1))
+                    n = numbers.get(kind) or self.next_number(kind)
+                    numbers[kind] = n + 1
+                    name = f"{kind} {n}"
+                    it = TokenItem(name, auto_initials(name), color, size)
+                    it.setPos(sp["x"] * k, sp["y"] * k)
+                else:
+                    continue
+                self.scene.addItem(it)
+        finally:
+            self._batch_adding = prev_batch
+        if not prev_batch:
+            self.schedule_vision()
 
