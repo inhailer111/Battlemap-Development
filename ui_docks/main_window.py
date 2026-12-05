@@ -29,7 +29,7 @@ from core.rulesets import RulesetManager, RulesetSettingsDialog
 from core.clock_dice import CampaignClock
 from map_canvas.canvas_items import (
     UnderlayItem, TokenItem, BuildingItem, RoadItem, TerrainItem,
-    DoorWallItem, FenceItem, PinItem, HazardItem, item_from_dict,
+    DoorWallItem, FenceItem, PropItem, PinItem, HazardItem, item_from_dict,
 )
 from map_canvas.vision import Vision, reset_explored
 from map_canvas.world_assets import Atlas, _ASSET_CACHE, _PROP_PIXMAP_CACHE, ensure_assets, list_all_props
@@ -707,15 +707,22 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
 
     def on_dm_view_changed(self):
         if self.ready:
-            if self.mirror:
-                self.sync_player_view()
+            if self.mirror and self.player_win is not None:
+                self.player_win.view._begin_mirror_fast_nav()
+                t = getattr(self, "_mirror_sync_timer", None)
+                if t is not None:
+                    if not t.isActive():
+                        t.start()
+                else:
+                    self.sync_player_view(fast=True)
             self.schedule_detail()
 
     def on_zoom_changed(self):
         if self.ready:
             if self.frame is not None:
                 self.frame.refresh()
-            self.refresh_token_geometry()
+            if not getattr(self.view, "_is_navigating", False):
+                self.refresh_token_geometry()
             self.on_dm_view_changed()
 
     def update_scale_ui(self, level):
@@ -896,19 +903,83 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self.ghost_floor_action.blockSignals(False)
         self.apply_floor_visibility()
 
+    def _building_interior_items(self, b: BuildingItem, floor_filter: str = None):
+        """Find interior furniture, doors, windows, hazards, and pins belonging to building `b` on its floor."""
+        target_floor = floor_filter if floor_filter is not None else (getattr(b, "floor", "1F") or "1F")
+        pad = 16.0
+        qrect = b.sceneBoundingRect().adjusted(-pad, -pad, pad, pad)
+        out = []
+        for cand in self.scene.items(qrect):
+            if cand is b or not isinstance(cand, (PropItem, DoorWallItem, HazardItem, PinItem)):
+                continue
+            if (getattr(cand, "floor", "1F") or "1F") != target_floor:
+                continue
+            # Test in building's local unrotated coordinates with a small perimeter margin so exterior doors/windows move too
+            center_lp = b.mapFromScene(cand.sceneBoundingRect().center())
+            if -pad <= center_lp.x() <= b.w + pad and -pad <= center_lp.y() <= b.h + pad:
+                out.append(cand)
+        return out
+
     def move_items_to_floor(self, items, flr: str):
         if flr not in FLOOR_ORDER:
             return
-        moved = 0
+        targets = []
+        seen = set()
+        carried_interiors = 0
         for it in items:
-            if hasattr(it, "floor"):
-                it.floor = flr
-                moved += 1
+            if it is None or id(it) in seen or not hasattr(it, "floor"):
+                continue
+            seen.add(id(it))
+            targets.append(it)
+            if isinstance(it, BuildingItem):
+                old_flr = getattr(it, "floor", "1F") or "1F"
+                for child in self._building_interior_items(it, floor_filter=old_flr):
+                    if id(child) not in seen:
+                        seen.add(id(child))
+                        targets.append(child)
+                        carried_interiors += 1
+        moved = 0
+        for it in targets:
+            it.floor = flr
+            moved += 1
         self.apply_floor_visibility()
         self.schedule_vision()
         if hasattr(self, "pin_journal_dock"):
             self.pin_journal_dock.refresh_pins()
-        self.statusBar().showMessage(f"Moved {moved} item(s) to floor {flr}.")
+        if carried_interiors > 0:
+            self.statusBar().showMessage(
+                f"Moved {moved} item(s) (including {carried_interiors} interior item(s)) to floor {flr}."
+            )
+        else:
+            self.statusBar().showMessage(f"Moved {moved} item(s) to floor {flr}.")
+
+    def duplicate_building_to_floor(self, b: BuildingItem, flr: str, generate_interior: bool = False):
+        """Clone a building's exact footprint onto another floor (e.g. 2F / B1 / Roof) without disturbing 1F."""
+        if flr not in FLOOR_ORDER:
+            return None
+        nb = BuildingItem(
+            b.kind,
+            b.w,
+            b.h,
+            label=b.label,
+            interior_done=False,
+            zone=b.zone,
+            angle=b.angle,
+        )
+        nb.setPos(b.pos())
+        nb.floor = flr
+        self.undo.push(AddCommand(self.scene, [nb]))
+        if Floors.active != flr:
+            self.set_active_floor(flr)
+        else:
+            self.apply_floor_visibility()
+        self.scene.clearSelection()
+        nb.setSelected(True)
+        if generate_interior:
+            self.populate_building_interior(nb, force=True, undoable=True)
+        self.schedule_vision()
+        self.statusBar().showMessage(f"Created {flr} story for {nb.label or nb.kind}.")
+        return nb
 
     def apply_floor_visibility(self):
         active = Floors.active
@@ -921,6 +992,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             if flr == active:
                 it.setVisible(True)
                 it.setOpacity(1.0)
+                it.setAcceptedMouseButtons(Qt.AllButtons)
                 if not isinstance(it, (UnderlayItem, TerrainItem)):
                     it.setFlag(QGraphicsItem.ItemIsSelectable, True)
                     it.setFlag(QGraphicsItem.ItemIsMovable, True)
@@ -930,6 +1002,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
                 it.setSelected(False)
                 it.setFlag(QGraphicsItem.ItemIsSelectable, False)
                 it.setFlag(QGraphicsItem.ItemIsMovable, False)
+                it.setAcceptedMouseButtons(Qt.NoButton)
             else:
                 it.setVisible(False)
                 it.setSelected(False)

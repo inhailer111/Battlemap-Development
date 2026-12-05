@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from core.config import (
-    UNITS_PER_FT, CELL, LEVELS, JUMP_PX, Zoom, Tokens,
+    UNITS_PER_FT, CELL, LEVELS, JUMP_PX, Floors, Zoom, Tokens,
     level_for_zoom, fmt_len, auto_initials, worldgen,
 )
 from map_canvas.canvas_items import (
@@ -38,6 +38,11 @@ class SessionControllerMixin:
         self.ping_timer = QTimer(self)
         self.ping_timer.setInterval(33)
         self.ping_timer.timeout.connect(self._tick_pings)
+        # Coalesce rapid GM pan/zoom events to ~60 FPS on the Player Screen so diagonal drags never double-paint
+        self._mirror_sync_timer = QTimer(self)
+        self._mirror_sync_timer.setSingleShot(True)
+        self._mirror_sync_timer.setInterval(16)
+        self._mirror_sync_timer.timeout.connect(lambda: self.sync_player_view(fast=True))
         self.scene.changed.connect(self.schedule_vision)
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.ready = True
@@ -67,9 +72,12 @@ class SessionControllerMixin:
         ray = QLineF(start_pt, end_pt)
         if ray.length() <= 1e-3:
             return True
+        active_floor = Floors.active
         ray_rect = QRectF(start_pt, end_pt).normalized().adjusted(-12.0, -12.0, 12.0, 12.0)
         for it in self.scene.items(ray_rect):
             if it in ignore_items:
+                continue
+            if (getattr(it, "floor", "1F") or "1F") != active_floor:
                 continue
             if isinstance(it, DoorWallItem):
                 if not it.blocks_vision():
@@ -96,7 +104,11 @@ class SessionControllerMixin:
         return True
 
     def check_building_interiors(self):
-        player_toks = [it for it in self.scene.items() if isinstance(it, TokenItem) and it.player]
+        active_floor = Floors.active
+        player_toks = [
+            it for it in self.scene.items()
+            if isinstance(it, TokenItem) and it.player and (getattr(it, "floor", "1F") or "1F") == active_floor
+        ]
         prev_inside = getattr(self, "_inside_buildings", set())
         if not player_toks:
             for b in list(prev_inside):
@@ -111,13 +123,15 @@ class SessionControllerMixin:
 
         max_peek_dist = 14.0 * UNITS_PER_FT
         pad = max_peek_dist + 160.0
-        # Spatial BSP-tree queries around each player token only!
+        # Spatial BSP-tree queries around each active-floor player token only!
         candidate_buildings = set()
         candidate_openings = set()
         for tok in player_toks:
             t_pos = tok.center() if hasattr(tok, "center") else tok.scenePos()
             qrect = QRectF(t_pos.x() - pad, t_pos.y() - pad, pad * 2.0, pad * 2.0)
             for it in self.scene.items(qrect):
+                if (getattr(it, "floor", "1F") or "1F") != active_floor:
+                    continue
                 if isinstance(it, BuildingItem):
                     candidate_buildings.add(it)
                 elif isinstance(it, DoorWallItem) and not it.blocks_vision():
@@ -213,6 +227,7 @@ class SessionControllerMixin:
         prev_done = bool(b.interior_done)
         b.interior_done = True
         b.has_player_inside = True
+        self._inside_buildings = getattr(self, "_inside_buildings", set()) | {b}
         b.update()
 
         seed = Atlas.current.seed if Atlas.current is not None else 42
@@ -480,7 +495,7 @@ class SessionControllerMixin:
         toks = [it for it in self.scene.items() if isinstance(it, TokenItem) and it.player]
         self.center_player_on_tokens(toks)
 
-    def sync_player_view(self):
+    def sync_player_view(self, fast: bool = False):
         if self.player_win is None or getattr(self, "_syncing", False):
             return
         self._syncing = True
@@ -494,11 +509,13 @@ class SessionControllerMixin:
                 if (abs(rect.width() - cur.width()) > 1e-6 * cur.width()
                         or abs(rect.height() - cur.height()) > 1e-6 * cur.height()):
                     self.frame.set_view_rect(rect)
-            self.player_win.view.show_rect(rect)
+            self.player_win.view.show_rect(rect, fast=fast)
             self.schedule_detail()
-            name = LEVELS[level_for_zoom(self.player_win.view.transform().m11())][0]
-            self.frame_label.setText(f"Players see {fmt_len(rect.width())} x {fmt_len(rect.height())} "
-                                     f"(1 sq = {name}).")
+            if not fast:
+                name = LEVELS[level_for_zoom(self.player_win.view.transform().m11())][0]
+                lbl_txt = f"Players see {fmt_len(rect.width())} x {fmt_len(rect.height())} (1 sq = {name})."
+                if self.frame_label.text() != lbl_txt:
+                    self.frame_label.setText(lbl_txt)
         finally:
             self._syncing = False
 
@@ -646,6 +663,8 @@ class SessionControllerMixin:
             self._batch_adding = False
 
         if loaded:
+            if Floors.active != "1F" and hasattr(self, "apply_floor_visibility"):
+                self.apply_floor_visibility()
             self.schedule_vision()
         if loaded < len(todo):
             self.detail_timer.start(24)

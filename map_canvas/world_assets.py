@@ -266,54 +266,66 @@ def render_terrain(w, vr, z, nx, ny, B):
     if nx <= 0 or ny <= 0 or w is None or z == 0:
         return None
 
-    fmt = getattr(QImage, "Format_RGB32", None) or QImage.Format.Format_RGB32
-    img = QImage(nx, ny, fmt)
-    bg_col = QColor(28, 32, 38)
-    img.fill(bg_col)
-
     has_elev = hasattr(w, "elevation") and callable(w.elevation)
+    elev_fn = w.elevation if has_elev else None
     seed = int(getattr(w, "seed", 1337))
     water_threshold = -0.52
 
-    water_palette = [
-        QColor(max(0, 32 - i * 3), max(0, 72 - i * 5), max(0, 114 - i * 6))
+    # Format_RGB32 on little-endian x86_64/arm64 is BGRA byte order
+    water_px = [
+        bytes((max(0, 114 - i * 6), max(0, 72 - i * 5), max(0, 32 - i * 3), 255))
         for i in range(8)
     ]
-    land_palette = []
+    land_px = []
     for i in range(32):
         t = i / 31.0
         if t < 0.35:
             u = t / 0.35
-            land_palette.append(QColor(int(52 + u * 20), int(74 + u * 22), int(48 + u * 10)))
+            r, g, b = int(52 + u * 20), int(74 + u * 22), int(48 + u * 10)
         elif t < 0.75:
             u = (t - 0.35) / 0.40
-            land_palette.append(QColor(int(72 + u * 40), int(96 + u * 18), int(58 + u * 20)))
+            r, g, b = int(72 + u * 40), int(96 + u * 18), int(58 + u * 20)
         else:
             u = (t - 0.75) / 0.25
-            land_palette.append(QColor(int(112 + u * 36), int(114 + u * 34), int(108 + u * 36)))
+            r, g, b = int(112 + u * 36), int(114 + u * 34), int(108 + u * 36)
+        land_px.append(bytes((b, g, r, 255)))
 
     inv_z_ft = 1.0 / (z * UNITS_PER_FT)
-    left_ft = vr.left() / UNITS_PER_FT
-    top_ft = vr.top() / UNITS_PER_FT
+    step_ft = B * inv_z_ft
+    left_ft = vr.left() / UNITS_PER_FT + 0.5 * step_ft
+    top_ft = vr.top() / UNITS_PER_FT + 0.5 * step_ft
+    seed_mul = (seed * 1442695041) & 0xFFFFFFFF
 
+    buf = bytearray(nx * ny * 4)
+    off = 0
     for py in range(ny):
-        fy = top_ft + (py + 0.5) * B * inv_z_ft
+        fy = top_ft + py * step_ft
+        py_mul = (py * 668265263 + seed_mul) & 0xFFFFFFFF
         for px in range(nx):
-            fx = left_ft + (px + 0.5) * B * inv_z_ft
-
-            elev = float(w.elevation(fx, fy)) if has_elev else 0.0
-            grain = (_hash2(px, py, seed) - 0.5) * 0.14
+            fx = left_ft + px * step_ft
+            elev = float(elev_fn(fx, fy)) if elev_fn is not None else 0.0
+            n = (px * 374761393 + py_mul) & 0xFFFFFFFF
+            n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+            grain = (((n ^ (n >> 16)) & 0xFFFFFFFF) / 4294967296.0 - 0.5) * 0.14
 
             if elev + grain * 0.35 < water_threshold:
-                depth = max(0.0, min(0.999, (water_threshold - elev) / 0.85))
-                col = water_palette[int(depth * len(water_palette))]
+                idx = int(((water_threshold - elev) / 0.85) * 8.0)
+                if idx < 0:
+                    idx = 0
+                elif idx > 7:
+                    idx = 7
+                buf[off:off + 4] = water_px[idx]
             else:
-                t = max(0.0, min(0.999, (elev - water_threshold + grain) / 1.85))
-                col = land_palette[int(t * len(land_palette))]
+                idx = int(((elev - water_threshold + grain) / 1.85) * 32.0)
+                if idx < 0:
+                    idx = 0
+                elif idx > 31:
+                    idx = 31
+                buf[off:off + 4] = land_px[idx]
+            off += 4
 
-            img.setPixelColor(px, py, col)
-
-    return img
+    fmt = getattr(QImage, "Format_RGB32", None) or QImage.Format.Format_RGB32
+    return QImage(bytes(buf), nx, ny, nx * 4, fmt).copy()
 
 def _hash2(a, b, seed=0):
     n = (int(a) * 374761393 + int(b) * 668265263 + int(seed) * 1442695041) & 0xFFFFFFFF
@@ -485,9 +497,9 @@ def draw_world(view, p, rect):
 
     is_nav = bool(getattr(view, "_is_navigating", False))
     # At town/tactical zoom (z >= 0.04) macro elevation varies slowly over miles, so B=48 + smooth bilinear upscale is identical & 3x faster!
-    B = 56 if is_nav else (48 if z >= 0.04 else 28)
-    # Overscan margin lets smooth drag-panning reuse the cached terrain QImage with zero recomputation!
-    pad_px = 140
+    B = 64 if is_nav else (48 if z >= 0.04 else 28)
+    # Generous overscan margin lets smooth drag-panning reuse the cached terrain QImage with zero recomputation!
+    pad_px = 240 if is_nav else 160
     pad_u = pad_px / z
     cache = getattr(view, "_world_cache", None)
     hit = False
@@ -531,7 +543,11 @@ def draw_world(view, p, rect):
         for county in counties:
             if not worldgen.overlaps(county.bbox, fx0, fy0, fx1, fy1):
                 continue
-            poly = QPolygonF([QPointF(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in county.polygon])
+            ckey = ("county", id(county))
+            poly = _QPATHS.get(ckey)
+            if poly is None:
+                poly = QPolygonF([QPointF(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in county.polygon])
+                _QPATHS[ckey] = poly
             if tint_alpha > 0:
                 col = QColor(county.color)
                 col.setAlpha(tint_alpha)

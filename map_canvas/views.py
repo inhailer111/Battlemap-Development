@@ -75,6 +75,10 @@ class MapView(QGraphicsView):
     def _on_dm_nav_settled(self):
         self._is_navigating = False
         self.setRenderHint(QPainter.Antialiasing, True)
+        if getattr(self.main, "ready", False):
+            self.main.refresh_token_geometry()
+            if getattr(self.main, "mirror", False) and getattr(self.main, "player_win", None) is not None:
+                self.main.sync_player_view(fast=False)
         self.viewport().update()
 
     def delete_selected(self):
@@ -519,8 +523,26 @@ class MapView(QGraphicsView):
         if ok:
             self.main.damage_structure(item, val)
 
+    def _top_active_item(self, pos):
+        """Return topmost item at viewport `pos` on the active floor, ignoring ghosted 1F reference items."""
+        active = Floors.active
+        for cand in self.items(pos):
+            if hasattr(cand, "floor") and (getattr(cand, "floor", "1F") or "1F") != active:
+                continue
+            return cand
+        return None
+
+    def _ghost_building_at(self, pos):
+        """Return a ghosted 1F BuildingItem under `pos` when viewing another floor (e.g. 2F / B1 / Roof)."""
+        if Floors.active == "1F" or not Floors.show_ghost:
+            return None
+        for cand in self.items(pos):
+            if isinstance(cand, BuildingItem) and (getattr(cand, "floor", "1F") or "1F") == "1F":
+                return cand
+        return None
+
     def contextMenuEvent(self, e):
-        it = self.itemAt(e.pos())
+        it = self._top_active_item(e.pos())
         sel = [x for x in self.scene().selectedItems() if hasattr(x, "to_dict")]
         if isinstance(it, PinItem):
             menu = QMenu(self)
@@ -584,6 +606,15 @@ class MapView(QGraphicsView):
             menu = QMenu(self)
             menu.addAction("Edit Building...", lambda: self.main.edit_building(it))
             menu.addAction("Generate Interior Furniture", lambda: self.main.populate_building_interior(it, force=True))
+            sub_story = menu.addMenu("Add Story on Floor (Copy Footprint)")
+            b_cur = getattr(it, "floor", "1F") or "1F"
+            for flr in FLOOR_ORDER:
+                if flr == b_cur:
+                    continue
+                sub_story.addAction(
+                    f"Create {flr} Story",
+                    lambda _=False, f=flr, bld=it: self.main.duplicate_building_to_floor(bld, f, generate_interior=False),
+                )
             self._add_floor_submenu(menu, [it])
             if hasattr(self.main, "contagion_gm_dock"):
                 gm = self.main.contagion_gm_dock
@@ -648,11 +679,30 @@ class MapView(QGraphicsView):
             self._clear_sticky_pan()
             e.accept()
             return
+        ghost_b = self._ghost_building_at(e.pos())
+        if ghost_b is not None:
+            flr = Floors.active
+            menu = QMenu(self)
+            menu.addAction(
+                f"Create {flr} Story Here (Copy Footprint)",
+                lambda bld=ghost_b, f=flr: self.main.duplicate_building_to_floor(bld, f, generate_interior=False),
+            )
+            menu.addAction(
+                f"Create {flr} Story + Generate Interior",
+                lambda bld=ghost_b, f=flr: self.main.duplicate_building_to_floor(bld, f, generate_interior=True),
+            )
+            menu.addSeparator()
+            menu.addAction("Switch Back to 1F", lambda: self.main.set_active_floor("1F"))
+            menu.exec(e.globalPos())
+            self._clear_sticky_pan()
+            e.accept()
+            return
         super().contextMenuEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         if self.tool == "select":
-            it = self.itemAt(e.position().toPoint())
+            pos = e.position().toPoint()
+            it = self._top_active_item(pos)
             if isinstance(it, PinItem):
                 self.main.edit_pin(it)
                 e.accept()
@@ -663,6 +713,12 @@ class MapView(QGraphicsView):
                 return
             if isinstance(it, (TokenItem, BuildingItem)):
                 (self.main.edit_token if isinstance(it, TokenItem) else self.main.edit_building)(it)
+                e.accept()
+                return
+            if it is None and self._ghost_building_at(pos) is not None:
+                self.main.statusBar().showMessage(
+                    f"1F reference ghost — right-click to create a {Floors.active} story here or switch back to 1F."
+                )
                 e.accept()
                 return
             super().mouseDoubleClickEvent(e)
@@ -727,7 +783,7 @@ class MapView(QGraphicsView):
             self._cur = FenceItem([self._start, self._end], self.fence_style, Snap.step / CELL)
             self.scene().addItem(self._cur)
         elif t == "doorwall":
-            it = self.itemAt(pos)
+            it = self._top_active_item(pos)
             if isinstance(it, DoorWallItem) and it.interactive:
                 self.undo.push(ToggleDoorCommand(it, on_change=self.main.schedule_vision))
                 kind_lbl = "Door" if it.is_door else "Window"
@@ -805,10 +861,12 @@ class MapView(QGraphicsView):
                 self._clear_sticky_pan()
                 return
             d = pos - self._pan
-            self._pan = pos
-            h, v = self.horizontalScrollBar(), self.verticalScrollBar()
-            h.setValue(h.value() - d.x())
-            v.setValue(v.value() - d.y())
+            if d.x() != 0 or d.y() != 0:
+                self._pan = pos
+                self._begin_dm_fast_nav()
+                h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+                h.setValue(h.value() - d.x())
+                v.setValue(v.value() - d.y())
             return
         sp = self.mapToScene(pos)
         self._hover_scene_pt = sp
@@ -1015,6 +1073,12 @@ class PlayerView(QGraphicsView):
         self._nav_sync_timer.setInterval(55)
         self._nav_sync_timer.timeout.connect(self._emit_navigated)
 
+        # Dedicated settle timer for GM mirror-follow bursts (restores full AA/fog without breaking Mirror mode)
+        self._mirror_settle_timer = QTimer(self)
+        self._mirror_settle_timer.setSingleShot(True)
+        self._mirror_settle_timer.setInterval(120)
+        self._mirror_settle_timer.timeout.connect(self._on_mirror_nav_settled)
+
         # Press-and-hold timer for quick Map Pings even in Pan mode
         self._ping_hold_timer = QTimer(self)
         self._ping_hold_timer.setSingleShot(True)
@@ -1037,6 +1101,20 @@ class PlayerView(QGraphicsView):
         self._nav_settle_timer.start()
         if not self._nav_sync_timer.isActive():
             self._nav_sync_timer.start()
+
+    def _begin_mirror_fast_nav(self):
+        if not self._is_navigating:
+            self._is_navigating = True
+            self.setRenderHint(QPainter.Antialiasing, False)
+        self._mirror_settle_timer.start()
+
+    def _on_mirror_nav_settled(self):
+        if self._is_navigating:
+            self._is_navigating = False
+            self.setRenderHint(QPainter.Antialiasing, True)
+            Zoom.tv = self.transform().m11()
+            self.main.refresh_token_geometry()
+            self.viewport().update()
 
     def _emit_navigated(self):
         Zoom.tv = self.transform().m11()
@@ -1086,16 +1164,23 @@ class PlayerView(QGraphicsView):
         if self.transform().m11() < 0.08:
             MapView._draw_macro_world_overlay(self, p)
 
-    def show_rect(self, rect):
+    def show_rect(self, rect, fast: bool = False):
         vp = self.viewport()
         if vp.width() <= 0 or vp.height() <= 0 or rect.width() <= 0 or rect.height() <= 0:
             return
+        if fast:
+            self._begin_mirror_fast_nav()
         s = min(vp.width() / rect.width(), vp.height() / rect.height())
-        self.resetTransform()
-        self.scale(s, s)
+        cur_s = self.transform().m11()
+        if abs(s - cur_s) > 1e-4 * max(1.0, cur_s):
+            self.resetTransform()
+            self.scale(s, s)
         self.centerOn(rect.center())
-        Zoom.tv = self.transform().m11()
-        self.main.refresh_token_geometry()
+        new_z = self.transform().m11()
+        old_z = Zoom.tv
+        Zoom.tv = new_z
+        if not fast and (old_z <= 0.0 or abs(new_z - old_z) / max(old_z, 1e-6) > 0.03):
+            self.main.refresh_token_geometry()
 
     def zoom_by(self, factor, center=False):
         cur = self.transform().m11()
