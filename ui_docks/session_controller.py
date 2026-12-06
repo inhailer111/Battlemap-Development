@@ -292,8 +292,12 @@ class SessionControllerMixin:
     def refresh_views(self):
         if hasattr(self, "view"):
             self.view.viewport().update()
+        if getattr(self, "iso_view", None) is not None and self.iso_view.isVisible():
+            self.iso_view.refresh_scene()
         if getattr(self, "player_win", None) is not None:
             self.player_win.view.viewport().update()
+            if hasattr(self.player_win, "iso_view") and self.player_win.iso_view.isVisible():
+                self.player_win.iso_view.refresh_scene()
 
     def set_night(self, v):
         Vision.night = v
@@ -523,9 +527,11 @@ class SessionControllerMixin:
     def clear_world_caches(self):
         self.view._world_cache = None
         self.view._cutout_cache = None
+        self.view._contour_cache = None
         if self.player_win is not None:
             self.player_win.view._world_cache = None
             self.player_win.view._cutout_cache = None
+            self.player_win.view._contour_cache = None
 
     def generate_state(self):
         if worldgen is None:

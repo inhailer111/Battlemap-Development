@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>InfinityGrid — Remote Player Screen</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Password Gate Modal -->
+  <div id="auth-overlay" class="auth-overlay">
+    <div class="auth-card">
+      <h1>InfinityGrid Tabletop</h1>
+      <p class="subtitle">Join the GM's live session</p>
+      <label class="field">
+        <span>Your Player Name</span>
+        <input id="inp-name" type="text" placeholder="e.g. Elena" maxlength="28" autocomplete="nickname" />
+      </label>
+      <label class="field">
+        <span>Session Password / Join Code</span>
+        <input id="inp-pass" type="password" placeholder="Enter session code" autocomplete="off" />
+      </label>
+      <div id="auth-err" class="auth-err hidden"></div>
+      <button id="btn-join" class="btn-primary">Join Session</button>
+    </div>
+  </div>
+
+  <!-- Main Player Viewport -->
+  <div id="app" class="app hidden">
+    <canvas id="map-canvas"></canvas>
+
+    <!-- Floating Top HUD -->
+    <header class="hud">
+      <div class="hud-group">
+        <span id="hud-status" class="pill pill-ok">● Live</span>
+        <span id="hud-clock" class="pill">Day 1</span>
+        <span id="hud-floor" class="pill pill-warn hidden">Floor: 1F</span>
+        <span id="hud-iso" class="pill pill-iso hidden">Iso 2.5D</span>
+        <span id="hud-turn" class="pill pill-turn hidden"></span>
+      </div>
+      <div class="hud-group">
+        <button id="btn-follow" class="hud-btn active" title="Follow GM Camera">Follow GM</button>
+        <button id="tool-pan" class="hud-btn active">Pan</button>
+        <button id="tool-ruler" class="hud-btn" title="Measure distance locally">Ruler</button>
+        <button id="tool-ping" class="hud-btn">Ping</button>
+        <button id="tool-move" class="hud-btn hidden" title="Drag your assigned token">Move</button>
+        <button id="tool-door" class="hud-btn hidden" title="Click doors/windows to open/close">Doors</button>
+        <button id="tool-chalk" class="hud-btn hidden" title="Draw temporary shared chalk">Chalk</button>
+      </div>
+      <div class="hud-group" id="dice-bar">
+        <button class="hud-btn dice-btn" data-die="1d20">d20</button>
+        <button class="hud-btn dice-btn" data-die="1d12">d12</button>
+        <button class="hud-btn dice-btn" data-die="1d10">d10</button>
+        <button class="hud-btn dice-btn" data-die="1d8">d8</button>
+        <button class="hud-btn dice-btn" data-die="1d6">d6</button>
+        <button class="hud-btn dice-btn" data-die="1d4">d4</button>
+        <button id="btn-drawer" class="hud-btn">Sheet &amp; Feed ◀</button>
+      </div>
+    </header>
+
+    <!-- Floating Toast -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Collapsible Tabbed Side Drawer -->
+    <aside id="drawer" class="drawer hidden">
+      <div class="drawer-head">
+        <div class="tab-strip">
+          <button class="tab-btn active" data-tab="sheet">Sheet</button>
+          <button class="tab-btn" data-tab="feed">Feed</button>
+          <button class="tab-btn" data-tab="rules">Rules</button>
+        </div>
+        <button id="btn-close-drawer" class="hud-btn">✕</button>
+      </div>
+
+      <!-- Tab 1: Character Sheet -->
+      <div id="tab-sheet" class="tab-pane">
+        <div class="drawer-section">
+          <div class="section-lbl">Active Character</div>
+          <select id="sheet-select" class="select-box"></select>
+        </div>
+        <div id="sheet-body" class="sheet-body">
+          <div class="empty-msg">No player tokens on the map yet.</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Roll Feed & Shared Notes -->
+      <div id="tab-feed" class="tab-pane hidden">
+        <div class="drawer-section">
+          <div class="section-lbl">Your Permissions</div>
+          <div id="perm-badges" class="perm-badges"></div>
+        </div>
+        <div class="drawer-section">
+          <div class="section-lbl">Custom Dice Roll</div>
+          <div class="roll-row">
+            <input id="inp-formula" type="text" placeholder="e.g. 2d6+3" />
+            <button id="btn-roll-custom" class="hud-btn active">Roll</button>
+          </div>
+        </div>
+        <div class="drawer-section flex-grow">
+          <div class="section-lbl">Roll Feed</div>
+          <div id="roll-log" class="roll-log"></div>
+        </div>
+        <div class="drawer-section">
+          <div class="section-lbl">Shared Player Notes</div>
+          <div id="shared-notes" class="shared-notes">(No shared notes yet)</div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Active Ruleset Quick Reference -->
+      <div id="tab-rules" class="tab-pane hidden">
+        <div id="rules-body" class="rules-body"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/client.js"></script>
+</body>
+</html>

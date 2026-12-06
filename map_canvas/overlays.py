@@ -219,6 +219,30 @@ def draw_ruler_and_template(view, p):
             label = f"{fmt_distance(dist_ft)}  ({sq:.1f} sq)"
         else:
             label = f"{dist_ft:,.0f} ft  ({sq:.1f} sq)" if dist_ft < 2640 else fmt_len(dist_ft * UNITS_PER_FT)
+        # Append vertical & true 3D distance whenever start and end differ meaningfully in height!
+        if dist_ft < 2640:
+            try:
+                from map_canvas.elevation import surface_elevation_ft, measure_distance_3d_ft
+                from map_canvas.world_assets import Atlas
+                from map_canvas.canvas_items import TokenItem
+                sc = view.scene()
+                za = surface_elevation_ft(sc, a.x(), a.y(), Atlas.current)
+                zb = surface_elevation_ft(sc, b.x(), b.y(), Atlas.current)
+                if sc is not None:
+                    for pt_chk, is_start in ((a, True), (b, False)):
+                        for cand in sc.items(QRectF(pt_chk.x() - 12, pt_chk.y() - 12, 24, 24)):
+                            if isinstance(cand, TokenItem) and abs(getattr(cand, "altitude_ft", 0.0)) >= 1.0:
+                                if is_start:
+                                    za += float(cand.altitude_ft)
+                                else:
+                                    zb += float(cand.altitude_ft)
+                                break
+                _, dz_ft, d3_ft = measure_distance_3d_ft(a, b, za, zb)
+                if abs(dz_ft) >= 2.5:
+                    arrow = "↑" if dz_ft > 0 else "↓"
+                    label += f"  |  {arrow} {dz_ft:+.0f} ft · 3D {d3_ft:,.0f} ft"
+            except Exception:
+                pass
         mid = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
         p.save()
         p.translate(mid)

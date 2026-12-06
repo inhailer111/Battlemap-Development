@@ -168,7 +168,8 @@ class TokenItem(Snappy, QGraphicsItem):
     def __init__(self, name, initials, color, size=1, player=False, vision_mod=0,
                  statuses=None, aura_ft=0, aura_color="#3b82f6", image_path="",
                  ruleset="", category="", profile_name="", profile=None,
-                 light_ft=0, light_cone=360, facing=0.0, light_color="#fef08a"):
+                 light_ft=0, light_cone=360, facing=0.0, light_color="#fef08a",
+                 altitude_ft=0.0):
         super().__init__()
         self.name, self.initials, self.color, self.size = name, initials, QColor(color), size
         self.player, self.vision_mod = player, vision_mod
@@ -179,6 +180,7 @@ class TokenItem(Snappy, QGraphicsItem):
         self.light_cone = max(15, min(360, int(light_cone or 360)))
         self.facing = float(facing or 0.0) % 360.0
         self.light_color = QColor(light_color or "#fef08a")
+        self.altitude_ft = float(altitude_ft or 0.0)
         self.image_path = image_path or ""
         self.ruleset = ruleset or ""
         self.category = category or ""
@@ -197,6 +199,7 @@ class TokenItem(Snappy, QGraphicsItem):
                 "aura_ft": self.aura_ft, "aura_color": self.aura_color.name(),
                 "light_ft": self.light_ft, "light_cone": self.light_cone,
                 "facing": self.facing, "light_color": self.light_color.name(),
+                "altitude_ft": self.altitude_ft,
                 "image_path": self.image_path,
                 "ruleset": self.ruleset, "category": self.category,
                 "profile_name": self.profile_name, "profile": dict(self.profile)}
@@ -213,6 +216,7 @@ class TokenItem(Snappy, QGraphicsItem):
         self.light_cone = max(15, min(360, int(d.get("light_cone", self.light_cone) or 360)))
         self.facing = float(d.get("facing", self.facing) or 0.0) % 360.0
         self.light_color = QColor(d.get("light_color", self.light_color.name()) or "#fef08a")
+        self.altitude_ft = float(d.get("altitude_ft", self.altitude_ft) or 0.0)
         self.image_path = d.get("image_path", "")
         self.ruleset = d.get("ruleset", self.ruleset)
         self.category = d.get("category", self.category)
@@ -343,6 +347,20 @@ class TokenItem(Snappy, QGraphicsItem):
                 p.setPen(QPen(QColor("#111827"), 1.5))
                 p.setBrush(QColor(STATUS_COLORS.get(st_name, "#ffffff")))
                 p.drawEllipse(QPointF(dx, dy), dot_r, dot_r)
+        if abs(getattr(self, "altitude_ft", 0.0)) >= 1.0 and k == 1.0:
+            afont = QFont()
+            afont.setBold(True)
+            afont.setPixelSize(11)
+            p.setFont(afont)
+            afm = QFontMetricsF(afont)
+            atxt = f"{self.altitude_ft:+.0f} ft"
+            aw = afm.horizontalAdvance(atxt) + 10
+            abox = QRectF((d - aw) / 2, -18, aw, 16)
+            p.setPen(QPen(QColor("#f59e0b"), 1.2))
+            p.setBrush(QColor(15, 23, 42, 225))
+            p.drawRoundedRect(abox, 4, 4)
+            p.setPen(QColor("#fde68a"))
+            p.drawText(abox, Qt.AlignCenter, atxt)
         if self.name and k == 1.0:
             font = QFont()
             font.setPixelSize(13)
@@ -639,11 +657,12 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
 
 
 class BuildingItem(Snappy, QGraphicsItem):
-    def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0):
+    def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0, height_ft=0.0):
         super().__init__()
         self.kind, self.w, self.h, self.label = kind, w, h, label
         self.zone = zone or ""
         self.angle = float(angle or 0.0)
+        self.height_ft = float(height_ft or 0.0)
         self.interior_done = bool(interior_done)
         self.has_player_inside = False
         self.floor = "1F"
@@ -667,7 +686,7 @@ class BuildingItem(Snappy, QGraphicsItem):
         return 0.0 <= lp.x() <= self.w and 0.0 <= lp.y() <= self.h
 
     def props(self):
-        return {"kind": self.kind, "label": self.label, "zone": self.zone, "angle": self.angle}
+        return {"kind": self.kind, "label": self.label, "zone": self.zone, "angle": self.angle, "height_ft": self.height_ft}
 
     def set_props(self, d):
         self.kind, self.label = d["kind"], d["label"]
@@ -676,6 +695,8 @@ class BuildingItem(Snappy, QGraphicsItem):
         if "angle" in d:
             self.angle = float(d["angle"] or 0.0)
             self.setRotation(self.angle)
+        if "height_ft" in d:
+            self.height_ft = float(d["height_ft"] or 0.0)
         self._refresh_paint_cache()
         self.update()
 
@@ -705,6 +726,8 @@ class BuildingItem(Snappy, QGraphicsItem):
         d = {"type": "building", "kind": self.kind, "label": self.label, "zone": self.zone,
              "angle": self.angle, "w": self.w, "h": self.h, "interior_done": self.interior_done,
              "x": self.pos().x(), "y": self.pos().y()}
+        if getattr(self, "height_ft", 0.0) > 0.0:
+            d["height_ft"] = self.height_ft
         if getattr(self, "floor", "1F") != "1F":
             d["floor"] = self.floor
         return d
@@ -1073,10 +1096,11 @@ def item_from_dict(d):
             d.get("profile_name", ""), d.get("profile", {}),
             d.get("light_ft", 0), d.get("light_cone", 360),
             d.get("facing", 0.0), d.get("light_color", "#fef08a"),
+            d.get("altitude_ft", 0.0),
         )
     elif t == "building":
         it = BuildingItem(d["kind"], d["w"], d["h"], d.get("label", ""), d.get("interior_done", False),
-                          d.get("zone", ""), d.get("angle", 0.0))
+                          d.get("zone", ""), d.get("angle", 0.0), d.get("height_ft", 0.0))
     elif t == "road":
         it = RoadItem([QPointF(x, y) for x, y in d["pts"]], d["style"],
                       d["width_ft"] if "width_ft" in d else d["width"] * 5)

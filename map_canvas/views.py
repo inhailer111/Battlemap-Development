@@ -15,6 +15,7 @@ from map_canvas.canvas_items import (
     HazardItem, PinItem,
 )
 from map_canvas.vision import draw_overlay
+from map_canvas.elevation import Elevation, draw_2d_contours, surface_elevation_ft
 from map_canvas.world_assets import Atlas, PROP_UNITS, get_prop_asset, draw_world
 from map_canvas.overlays import (
     Pointer, Ruler, Template, Chalk,
@@ -177,7 +178,10 @@ class MapView(QGraphicsView):
         self.refresh_level()
 
     def show_status(self, sp):
-        self.main.coord_pill.setText(f"X: {sp.x() / UNITS_PER_FT:,.0f} ft   Y: {sp.y() / UNITS_PER_FT:,.0f} ft")
+        elev_ft = surface_elevation_ft(self.scene(), sp.x(), sp.y(), Atlas.current)
+        self.main.coord_pill.setText(
+            f"X: {sp.x() / UNITS_PER_FT:,.0f} ft   Y: {sp.y() / UNITS_PER_FT:,.0f} ft   Elev: {elev_ft:+.0f} ft"
+        )
         self.main.scale_pill.setText(f"1 sq = {fmt_len(Snap.step)}")
         cur, t = self._cur, self.tool
         msg = ""
@@ -359,6 +363,12 @@ class MapView(QGraphicsView):
                     Atlas.warned = True
                     import traceback
                     traceback.print_exc()
+        if Elevation.show_contours:
+            try:
+                vr = self.mapToScene(self.viewport().rect()).boundingRect()
+                draw_2d_contours(self, p, vr, self.transform().m11(), Atlas.current)
+            except Exception:
+                pass
         g = LEVELS[level_for_zoom(self.transform().m11())][1] * UNITS_PER_FT
         step = g * self.transform().m11()
         if not self.show_grid or Snap.grid_type == "none" or step < 4:
@@ -591,6 +601,13 @@ class MapView(QGraphicsView):
             sub_l.addSeparator()
             click_sp = self.mapToScene(e.pos())
             sub_l.addAction("Aim Light Toward Cursor", lambda tok=it, pt=click_sp: self.main.aim_token_light_at(tok, pt))
+            sub_alt = menu.addMenu(f"Altitude / Fly ({getattr(it, 'altitude_ft', 0.0):+.0f} ft)")
+            sub_alt.addAction("+5 ft Higher", lambda tok=it: self.main.set_token_altitude(tok, getattr(tok, "altitude_ft", 0.0) + 5.0))
+            sub_alt.addAction("-5 ft Lower", lambda tok=it: self.main.set_token_altitude(tok, max(0.0, getattr(tok, "altitude_ft", 0.0) - 5.0)))
+            sub_alt.addSeparator()
+            for alt_v in (0, 5, 10, 15, 20, 30, 50):
+                lbl_a = "Land (0 ft)" if alt_v == 0 else f"+{alt_v} ft"
+                sub_alt.addAction(lbl_a, lambda _=False, tok=it, av=float(alt_v): self.main.set_token_altitude(tok, av))
             if hasattr(self.main, "combat_dock"):
                 menu.addAction("Add to Combat Tracker", lambda tok=it: (self.main.combat_dock.add_tokens([tok]), self.main.combat_dock.raise_()))
             self._add_floor_submenu(menu, [it])

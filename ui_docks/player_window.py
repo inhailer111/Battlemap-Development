@@ -1,12 +1,13 @@
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QButtonGroup, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QPushButton, QSpinBox, QTabWidget,
-    QTextEdit, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMainWindow, QPushButton, QSpinBox, QStackedWidget,
+    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 from core.clock_dice import CONTAGION_WEAPON_CLASSES
 from map_canvas.canvas_items import TokenItem
 from map_canvas.views import PlayerView
+from map_canvas.iso_view import IsoEncounterWidget
 from ui_docks.player_sheet import CharacterSheetWidget
 
 
@@ -140,20 +141,24 @@ class PlayerWindow(QMainWindow):
         rlay.setSpacing(0)
 
         self.view = PlayerView(scene, main)
-        rlay.addWidget(self.view, 1)
+        self.iso_view = IsoEncounterWidget(scene, main, is_player=True)
+        self.view_stack = QStackedWidget(root)
+        self.view_stack.addWidget(self.view)
+        self.view_stack.addWidget(self.iso_view)
+        rlay.addWidget(self.view_stack, 1)
 
         self.drawer = self._build_drawer()
         self.drawer.setVisible(False)
         rlay.addWidget(self.drawer)
         self.setCentralWidget(root)
 
-        # ---- Floating Top HUD overlaid on the map view
+        # ---- Floating Top HUD overlaid on the map view stack (floats over both 2D & Iso 2.5D!)
         self.hud = self._build_floating_hud()
-        self.hud.setParent(self.view)
+        self.hud.setParent(self.view_stack)
         self.hud.show()
 
-        # ---- Floating Roll Toast overlaid bottom-left of the map view
-        self.toast = QFrame(self.view)
+        # ---- Floating Roll Toast overlaid bottom-left of the map view stack
+        self.toast = QFrame(self.view_stack)
         self.toast.setObjectName("RollToast")
         self.toast.setStyleSheet(TOAST_STYLE)
         tlay = QVBoxLayout(self.toast)
@@ -560,6 +565,15 @@ class PlayerWindow(QMainWindow):
         flr = Floors.active
         self.hud_floor.setText(f"Floor: {flr}")
         self.hud_floor.setVisible(flr != "1F")
+
+    def set_iso_mode(self, enabled: bool, dm_canvas=None):
+        enabled = bool(enabled)
+        self.view_stack.setCurrentIndex(1 if enabled else 0)
+        if enabled and dm_canvas is not None:
+            self.iso_view.canvas.sync_from(dm_canvas)
+        self.hud.raise_()
+        if self.toast.isVisible():
+            self.toast.raise_()
         self._position_overlays()
 
     def sync_turn(self, turn_summary: str):

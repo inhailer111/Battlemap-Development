@@ -5,7 +5,7 @@ import random
 import re
 import sys
 from pathlib import Path
-from PySide6.QtCore import Qt, QRectF, QSize
+from PySide6.QtCore import Qt, QPointF, QRectF, QSize
 from PySide6.QtGui import (
     QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap, QUndoStack,
 )
@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
     QFrame, QGraphicsItem, QGraphicsScene, QGridLayout, QHBoxLayout,
     QInputDialog, QLabel, QListWidgetItem, QMainWindow, QMessageBox,
-    QSizePolicy, QSpinBox, QTabBar, QToolButton, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 from core.config import (
     UNITS_PER_FT, CELL, HALF, LIGHT_PEN, DARK_PEN,
@@ -32,9 +32,11 @@ from map_canvas.canvas_items import (
     DoorWallItem, FenceItem, PropItem, PinItem, HazardItem, item_from_dict,
 )
 from map_canvas.vision import Vision, reset_explored
+from map_canvas.elevation import Elevation
 from map_canvas.world_assets import Atlas, _ASSET_CACHE, _PROP_PIXMAP_CACHE, ensure_assets, list_all_props
 from map_canvas.overlays import Pointer, Ruler, Template, Chalk, AddCommand, RemoveCommand, EditTokenCommand
 from map_canvas.views import MapView
+from map_canvas.iso_view import IsoEncounterWidget
 from ui_docks.dialogs import TokenDialog, CategoryDialog, BuildingDialog
 from ui_docks.dock_panels import DockPanelsMixin
 from ui_docks.session_controller import SessionControllerMixin
@@ -62,9 +64,15 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.scene.setSceneRect(-HALF, -HALF, 2 * HALF, 2 * HALF)
         self.undo = QUndoStack(self)
         self.view = MapView(self.scene, self.undo, self)
+        self.iso_view = IsoEncounterWidget(self.scene, self, is_player=False)
+        self.iso_view.exitRequested.connect(lambda: self.toggle_iso_encounter(False))
+        self.iso_view.canvas.stateSynced.connect(self.sync_player_iso)
+        self.central_stack = QStackedWidget(self)
+        self.central_stack.addWidget(self.view)
+        self.central_stack.addWidget(self.iso_view)
         self.tool_actions = {}
         self.tool_pages = {}
-        self.setCentralWidget(self.view)
+        self.setCentralWidget(self.central_stack)
         self._tool_rail_host = QFrame(self)
         self._tool_rail_host.setObjectName("ToolRail")
         self._tool_rail_host.setFixedWidth(76)
@@ -233,6 +241,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self._floor_menu_actions[flr] = fa
         flr_menu.addSeparator()
         self.ghost_floor_action = self.act(flr_menu, "Show Dimmed 1F Alignment Ghost", self.set_floor_ghost, None, True, True)
+        self.contours_action = self.act(m, "Show 2D Topographic Contours && Cliffs", self.set_show_contours, None, True, Elevation.show_contours)
+        self.iso_action = self.act(m, "Isometric 2.5D Encounter View", self.toggle_iso_encounter, "Shift+I", True, False)
         gm = m.addMenu("Go to City or Town")
         gm.aboutToShow.connect(lambda: self.fill_city_menu(gm))
 
@@ -244,6 +254,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         sub = pm.addMenu("Open on Screen")
         sub.aboutToShow.connect(lambda: self.fill_screen_menu(sub))
         self.act(pm, "Close Player Screen", self.close_player_screen)
+        pm.addSeparator()
+        self.act(pm, "Host Multi-Client Web Server...", self.open_multiclient_host)
         pm.addSeparator()
         self.act(pm, "Character Roster && Library...", self.open_character_roster, "Ctrl+Shift+C")
         self.act(pm, "Create New Character...", lambda: self.open_character_creator(created_by="dm"))
@@ -357,6 +369,9 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.laser_action.setToolTip("Laser Pointer (H)")
         tb.addAction(self.night_action)
         tb.addAction(self.laser_action)
+        self.iso_action.setText("Iso 2.5D")
+        self.iso_action.setToolTip("Toggle 2.5D Isometric Encounter View (Shift+I)")
+        tb.addAction(self.iso_action)
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -902,6 +917,59 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self.ghost_floor_action.setChecked(Floors.show_ghost)
             self.ghost_floor_action.blockSignals(False)
         self.apply_floor_visibility()
+
+    def set_show_contours(self, enabled: bool):
+        Elevation.show_contours = bool(enabled)
+        if hasattr(self, "contours_action") and self.contours_action.isChecked() != Elevation.show_contours:
+            self.contours_action.blockSignals(True)
+            self.contours_action.setChecked(Elevation.show_contours)
+            self.contours_action.blockSignals(False)
+        self.refresh_views()
+
+    def set_token_altitude(self, tok, alt_ft: float):
+        tok.altitude_ft = max(0.0, float(alt_ft or 0.0))
+        tok.update()
+        self.refresh_views()
+        if hasattr(self, "iso_view") and self.iso_view is not None and self.iso_view.isVisible():
+            self.iso_view.refresh_scene()
+        self.statusBar().showMessage(f"{tok.name or 'Token'} altitude set to +{tok.altitude_ft:.0f} ft.")
+
+    def iso_default_center(self):
+        vr = self.view_rect()
+        flr = Floors.active
+        in_view = [
+            it.center() for it in self.scene.items(vr)
+            if isinstance(it, TokenItem) and it.player and (getattr(it, "floor", "1F") or "1F") == flr
+        ]
+        if in_view:
+            return QPointF(sum(p.x() for p in in_view) / len(in_view), sum(p.y() for p in in_view) / len(in_view))
+        return vr.center()
+
+    def toggle_iso_encounter(self, enabled: bool):
+        enabled = bool(enabled)
+        if hasattr(self, "iso_action") and self.iso_action.isChecked() != enabled:
+            self.iso_action.blockSignals(True)
+            self.iso_action.setChecked(enabled)
+            self.iso_action.blockSignals(False)
+        if enabled:
+            self.central_stack.setCurrentIndex(1)
+            self.iso_view.canvas.frame_center(self.iso_default_center())
+            self.iso_view.canvas.setFocus()
+            self.sync_player_iso()
+            self.statusBar().showMessage("Isometric 2.5D Encounter View active — drag to measure 3D distance, Q/E to rotate.")
+        else:
+            self.central_stack.setCurrentIndex(0)
+            if self.player_win is not None and hasattr(self.player_win, "set_iso_mode"):
+                self.player_win.set_iso_mode(False)
+            self.refresh_views()
+            self.statusBar().showMessage("Returned to 2D Top-Down Map.")
+
+    def sync_player_iso(self):
+        if self.player_win is not None and hasattr(self.player_win, "set_iso_mode"):
+            if self.central_stack.currentIndex() == 1:
+                self.player_win.set_iso_mode(True, self.iso_view.canvas)
+            else:
+                self.player_win.set_iso_mode(False)
 
     def _building_interior_items(self, b: BuildingItem, floor_filter: str = None):
         """Find interior furniture, doors, windows, hazards, and pins belonging to building `b` on its floor."""
@@ -1466,10 +1534,23 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             return self.save_file()
         return r == QMessageBox.Discard
 
+    def open_multiclient_host(self):
+        try:
+            from multiclient import open_host_dialog
+            open_host_dialog(self)
+        except Exception as ex:
+            QMessageBox.warning(self, "Multi-Client Unavailable", f"Could not load multiclient module:\n{ex}")
+
     def closeEvent(self, e):
         if not self.confirm_discard():
             e.ignore()
             return
+        if getattr(self, "_multiclient_bridge", None) is not None:
+            try:
+                from multiclient import shutdown_host
+                shutdown_host(self)
+            except Exception:
+                pass
         if self.player_win is not None:
             self.player_win.close()
         if hasattr(self, "contagion_gm_dock"):
@@ -1482,6 +1563,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.scene.clear()
         self.frame = None
         reset_explored()
+        Elevation.clear_overrides()
         Chalk.strokes.clear()
         Ruler.active = False
         Template.active = False
@@ -1563,6 +1645,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self.player_win.sync_notes()
         self.set_floor_ghost(data.get("floor_ghost", True))
         self.set_active_floor(data.get("active_floor", "1F"))
+        Elevation.load_overrides(data.get("elevation_overrides", []))
+        self.clear_world_caches()
         if hasattr(self, "pin_journal_dock"):
             self.pin_journal_dock.refresh_pins()
         self.path = path
@@ -1597,6 +1681,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
                 "active_ruleset": self.ruleset_manager.active_ruleset_name,
                 "active_floor": Floors.active,
                 "floor_ghost": Floors.show_ghost,
+                "elevation_overrides": Elevation.serialize_overrides(),
                 "player_notes": self.player_notes,
                 "gm_notes": self.gm_notes,
                 "world": Atlas.current.to_dict() if Atlas.current is not None else None}
