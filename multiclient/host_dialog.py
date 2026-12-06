@@ -1,4 +1,4 @@
-"""DM Multi-Client Host Control Panel (Start/Stop, Password, Join URLs, Connected Player Permissions)."""
+"""DM Multi-Client Host Control Panel (LAN, Direct Auto-UPnP, Online Relay, Password & Permissions)."""
 import webbrowser
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -18,7 +18,7 @@ class MultiClientHostDialog(QDialog):
         super().__init__(parent)
         self.bridge = bridge
         self.setWindowTitle("InfinityGrid — Multi-Client Web Host")
-        self.resize(680, 460)
+        self.resize(720, 500)
         self.setWindowFlag(Qt.Window, True)
 
         root = QVBoxLayout(self)
@@ -38,7 +38,29 @@ class MultiClientHostDialog(QDialog):
         status_row.addWidget(self.btn_toggle)
         form.addRow("Status", status_row)
 
+        mode_row = QHBoxLayout()
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("LAN Only (Local Wi-Fi / TV)", "lan")
+        self.mode_combo.addItem("Direct Internet (Auto Router UPnP)", "upnp")
+        self.mode_combo.addItem("Online Relay Server (Worldwide HTTPS)", "relay")
+        idx = self.mode_combo.findData(bridge.mode)
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        mode_row.addWidget(self.mode_combo, 1)
+        form.addRow("Access Mode", mode_row)
+
+        self.relay_row_w = QWidget()
+        rlay = QHBoxLayout(self.relay_row_w)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        self.relay_edit = QLineEdit(bridge.relay_url)
+        self.relay_edit.setPlaceholderText("e.g. https://play.yourdomain.com  or  http://127.0.0.1:9000")
+        rlay.addWidget(self.relay_edit, 1)
+        self.relay_lbl = QLabel("Relay URL")
+        form.addRow(self.relay_lbl, self.relay_row_w)
+
         cfg_row = QHBoxLayout()
+        self.port_lbl = QLabel("Port:")
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1024, 65535)
         self.port_spin.setValue(bridge.port)
@@ -47,7 +69,7 @@ class MultiClientHostDialog(QDialog):
         self.pass_edit.editingFinished.connect(lambda: self.bridge.set_password(self.pass_edit.text()))
         btn_regen = QPushButton("New Code")
         btn_regen.clicked.connect(self._regen_password)
-        cfg_row.addWidget(QLabel("Port:"))
+        cfg_row.addWidget(self.port_lbl)
         cfg_row.addWidget(self.port_spin)
         cfg_row.addSpacing(10)
         cfg_row.addWidget(QLabel("Password:"))
@@ -64,20 +86,17 @@ class MultiClientHostDialog(QDialog):
         btn_invite.setToolTip("Copy Join URL + Session Password together")
         btn_invite.clicked.connect(self._copy_invite)
         btn_open = QPushButton("Open in Browser")
-        btn_open.clicked.connect(self._open_local)
+        btn_open.clicked.connect(self._open_browser)
         url_row.addWidget(self.url_edit, 1)
         url_row.addWidget(btn_copy)
         url_row.addWidget(btn_invite)
         url_row.addWidget(btn_open)
         form.addRow("Join URL", url_row)
 
-        tip = QLabel(
-            "Players on your Wi-Fi can open the Join URL in any browser. "
-            "For remote players worldwide, point Cloudflare Tunnel / Tailscale / ngrok at localhost:<port>."
-        )
-        tip.setWordWrap(True)
-        tip.setStyleSheet("color:#94a3b8; font-size:11px;")
-        form.addRow(tip)
+        self.note_lbl = QLabel("")
+        self.note_lbl.setWordWrap(True)
+        self.note_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        form.addRow(self.note_lbl)
         root.addWidget(srv_box)
 
         # ---- Connected Players & Permissions Table
@@ -111,17 +130,42 @@ class MultiClientHostDialog(QDialog):
 
         bridge.clientsChanged.connect(self.refresh_clients)
         bridge.serverStateChanged.connect(self._refresh_server_ui)
+        self._on_mode_changed()
         self._refresh_server_ui(bridge.is_running)
         self.refresh_clients()
+
+    def _selected_mode(self) -> str:
+        return str(self.mode_combo.currentData() or "lan")
+
+    def _on_mode_changed(self):
+        mode = self._selected_mode()
+        is_relay = (mode == "relay")
+        self.relay_lbl.setVisible(is_relay)
+        self.relay_row_w.setVisible(is_relay)
+        self.port_lbl.setVisible(not is_relay)
+        self.port_spin.setVisible(not is_relay)
+        if not self.bridge.is_running:
+            if mode == "lan":
+                self.note_lbl.setText("Devices on your home Wi-Fi can join via the LAN link.")
+            elif mode == "upnp":
+                self.note_lbl.setText("Automatically requests a temporary router port forward via UPnP (closes on Stop).")
+            else:
+                self.note_lbl.setText("Connects outbound to your InfinityGrid Relay Server — works worldwide with zero port forwarding.")
 
     def _toggle_server(self):
         if self.bridge.is_running:
             self.bridge.stop()
             return
+        mode = self._selected_mode()
         try:
-            self.bridge.start(port=self.port_spin.value(), password=self.pass_edit.text().strip())
-        except OSError as ex:
-            QMessageBox.warning(self, "Could Not Start Server", f"Port {self.port_spin.value()} failed:\n{ex}")
+            self.bridge.start(
+                port=self.port_spin.value(),
+                password=self.pass_edit.text().strip(),
+                mode=mode,
+                relay_url=self.relay_edit.text().strip(),
+            )
+        except Exception as ex:
+            QMessageBox.warning(self, "Could Not Start Hosting", str(ex))
 
     def _regen_password(self):
         pw = generate_password(6)
@@ -139,27 +183,42 @@ class MultiClientHostDialog(QDialog):
         msg = f"Join InfinityGrid Tabletop: {url}  |  Code: {pw}" if pw else f"Join InfinityGrid Tabletop: {url}"
         QApplication.clipboard().setText(msg)
 
-    def _open_local(self):
+    def _open_browser(self):
         if not self.bridge.is_running:
             self._toggle_server()
         if self.bridge.is_running:
-            webbrowser.open(f"http://127.0.0.1:{self.bridge.port}")
+            target = self.bridge.join_url if self.bridge.mode == "relay" else self.bridge.local_url
+            if target:
+                webbrowser.open(target)
 
     def _refresh_server_ui(self, running: bool):
+        self.mode_combo.setEnabled(not running)
         self.port_spin.setEnabled(not running)
+        self.relay_edit.setEnabled(not running)
         if running:
-            ip = detect_lan_ip()
-            self.status_lbl.setText(f"● Live on port {self.bridge.port}")
+            if self.bridge.mode == "relay":
+                self.status_lbl.setText(f"● Live Online (Room {self.bridge.relay_client.room_code})")
+            elif self.bridge.mode == "upnp" and self.bridge._upnp_mapping is not None:
+                self.status_lbl.setText(f"● Live via UPnP (Port {self.bridge.port})")
+            else:
+                self.status_lbl.setText(f"● Live on LAN (Port {self.bridge.port})")
             self.status_lbl.setStyleSheet("color:#4ade80; font-weight:bold;")
-            self.btn_toggle.setText("Stop Host Server")
+            self.btn_toggle.setText("Stop Hosting")
             self.btn_toggle.setStyleSheet("background:#dc2626; color:#fff; font-weight:bold; padding:5px 14px;")
-            self.url_edit.setText(f"http://{ip}:{self.bridge.port}")
+            self.url_edit.setText(self.bridge.join_url)
+            if self.bridge.status_note:
+                self.note_lbl.setText(self.bridge.status_note)
         else:
             self.status_lbl.setText("● Stopped")
             self.status_lbl.setStyleSheet("color:#94a3b8; font-weight:bold;")
             self.btn_toggle.setText("Start Host Server")
             self.btn_toggle.setStyleSheet("background:#2563eb; color:#fff; font-weight:bold; padding:5px 14px;")
-            self.url_edit.setText(f"http://{detect_lan_ip()}:{self.port_spin.value()}")
+            self.url_edit.setText(
+                f"{self.relay_edit.text().strip().rstrip('/')}/r/<room>"
+                if self._selected_mode() == "relay"
+                else f"http://{detect_lan_ip()}:{self.port_spin.value()}"
+            )
+            self._on_mode_changed()
 
     def refresh_clients(self):
         clients = self.bridge.server.list_clients()

@@ -1,22 +1,30 @@
-"""Thread-safe Qt bridge connecting MainWindow to the pure-Python multiclient server.
+"""Thread-safe Qt bridge connecting MainWindow to Local LAN, Auto-UPnP, or Online Relay hosting.
 
 Lives 100% inside multiclient/ so the main desktop application requires zero direct coupling
-to WebSockets, networking threads, or remote client protocol logic.
+to WebSockets, UPnP, relay servers, or remote client protocol logic.
 """
+import json
+import os
 from PySide6.QtCore import QObject, QPointF, QTimer, Signal
 from PySide6.QtGui import QColor
 
 from map_canvas.canvas_items import DoorWallItem, TokenItem
 from map_canvas.overlays import Chalk, MoveCommand, ToggleDoorCommand
-from multiclient.protocol import DEFAULT_PORT, generate_password
+from multiclient.protocol import DEFAULT_PORT, detect_lan_ip, generate_password
+from multiclient.relay_client import RelayHostClient
 from multiclient.server import MultiClientServer
 from multiclient.state_serializer import serialize_player_state_json
+from multiclient.upnp import close_upnp_port, open_upnp_port
+
+
+DEFAULT_RELAY_URL = os.environ.get("INFINITYGRID_RELAY_URL", "http://127.0.0.1:9000")
 
 
 class MultiClientBridge(QObject):
-    """Bridges MainWindow <-> MultiClientServer via Qt signals and diff-checked polling."""
+    """Bridges MainWindow <-> Local/UPnP/Relay transports via Qt signals and diff-checked polling."""
 
     _actionSignal = Signal(str, str, dict)
+    _disconnectedSignal = Signal(str)
     clientsChanged = Signal()
     serverStateChanged = Signal(bool)
 
@@ -26,15 +34,29 @@ class MultiClientBridge(QObject):
         self._last_json = ""
         self.password = generate_password(6)
         self.port = DEFAULT_PORT
+        self.mode = "lan"  # "lan" | "upnp" | "relay"
+        self.relay_url = DEFAULT_RELAY_URL
+        self.join_url = ""
+        self.local_url = ""
+        self.status_note = ""
+        self._upnp_mapping = None
 
         self._actionSignal.connect(self._handle_action_on_main_thread)
+        self._disconnectedSignal.connect(self._handle_relay_disconnected)
 
-        self.server = MultiClientServer(
+        self.local_server = MultiClientServer(
             on_action=self._emit_action_threadsafe,
             on_clients_changed=self._emit_clients_threadsafe,
         )
+        self.relay_client = RelayHostClient(
+            on_action=self._emit_action_threadsafe,
+            on_clients_changed=self._emit_clients_threadsafe,
+            on_disconnected=lambda reason: self._disconnectedSignal.emit(reason),
+        )
+        # Active transport pointer (always exposes MultiClientServer's API)
+        self.server = self.local_server
 
-        # Diff-checked state broadcaster (~8 Hz only while server is running & state actually changed!)
+        # Diff-checked state broadcaster (~8 Hz only while hosting & state actually changed)
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(125)
         self._sync_timer.timeout.connect(self.push_state_if_changed)
@@ -45,20 +67,63 @@ class MultiClientBridge(QObject):
     def _emit_clients_threadsafe(self):
         self.clientsChanged.emit()
 
+    def _handle_relay_disconnected(self, reason: str):
+        self._sync_timer.stop()
+        self.status_note = reason
+        self.serverStateChanged.emit(False)
+        self.clientsChanged.emit()
+
     @property
     def is_running(self) -> bool:
         return self.server.is_running
 
-    def start(self, port: int = None, password: str = None, host: str = "0.0.0.0"):
+    def start(self, port: int = None, password: str = None, host: str = "0.0.0.0", mode: str = None, relay_url: str = None):
+        if mode is not None:
+            self.mode = str(mode)
         if port is not None:
             self.port = int(port)
         if password is not None:
             self.password = str(password).strip()
+        if relay_url is not None:
+            self.relay_url = str(relay_url).strip()
+
+        self.status_note = ""
         snap = serialize_player_state_json(self.main)
         self._last_json = snap
-        self.server.set_latest_state(snap)
-        _, bound_port = self.server.start(host=host, port=self.port, password=self.password)
+
+        if self.mode == "relay":
+            self.server = self.relay_client
+            self.relay_client.set_latest_state(snap)
+            room_code, pub_url = self.relay_client.connect(self.relay_url, password=self.password)
+            self.join_url = pub_url
+            self.local_url = pub_url
+            self.status_note = f"Connected to Online Relay (Room {room_code})."
+            self._sync_timer.start()
+            self.serverStateChanged.emit(True)
+            self.clientsChanged.emit()
+            return room_code
+
+        # Local LAN or Direct Auto-UPnP
+        self.server = self.local_server
+        self.local_server.set_latest_state(snap)
+        _, bound_port = self.local_server.start(host=host, port=self.port, password=self.password)
         self.port = bound_port
+        lan_ip = detect_lan_ip()
+        self.local_url = f"http://127.0.0.1:{bound_port}"
+        self.join_url = f"http://{lan_ip}:{bound_port}"
+
+        if self.mode == "upnp":
+            mapping, err = open_upnp_port(lan_ip, bound_port)
+            if mapping is not None:
+                self._upnp_mapping = mapping
+                self.join_url = f"http://{mapping.external_ip}:{mapping.external_port}"
+                self.status_note = f"Router UPnP mapped TCP {mapping.external_port} → {lan_ip}:{bound_port}."
+            else:
+                self._upnp_mapping = None
+                self.status_note = f"LAN active, but UPnP unavailable: {err}"
+        else:
+            self.status_note = f"Hosting on local Wi-Fi ({self.join_url})."
+
         self._sync_timer.start()
         self.serverStateChanged.emit(True)
         self.clientsChanged.emit()
@@ -66,8 +131,16 @@ class MultiClientBridge(QObject):
 
     def stop(self):
         self._sync_timer.stop()
-        self.server.stop()
+        if self._upnp_mapping is not None:
+            close_upnp_port(self._upnp_mapping)
+            self._upnp_mapping = None
+        if self.local_server.is_running:
+            self.local_server.stop()
+        if self.relay_client.is_running:
+            self.relay_client.stop()
         self._last_json = ""
+        self.join_url = ""
+        self.status_note = ""
         self.serverStateChanged.emit(False)
         self.clientsChanged.emit()
 
@@ -96,7 +169,6 @@ class MultiClientBridge(QObject):
             snap = serialize_player_state_json(self.main)
             self._last_json = snap
             self.server.set_latest_state(snap)
-            import json
             try:
                 self.server.send_to_client(client_id, json.loads(snap))
             except Exception:

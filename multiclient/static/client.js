@@ -100,18 +100,26 @@
     }
   }
 
+  function detectRoomCode() {
+    const m = location.pathname.match(/^\/r\/([A-Za-z0-9_-]+)/);
+    if (m) return m[1].toUpperCase();
+    const qs = new URLSearchParams(location.search);
+    return (qs.get('room') || '').trim().toUpperCase();
+  }
+
   function connect(name, password) {
     kickedOut = false;
     lastAuth = { name, password };
     clearTimeout(reconnectTimer);
     authErr.classList.add('hidden');
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/ws`;
+    const room = detectRoomCode();
+    const url = `${proto}//${location.host}/ws${room ? '?room=' + encodeURIComponent(room) : ''}`;
     if (ws) { try { ws.close(); } catch (_) {} }
     ws = new WebSocket(url);
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', name, password }));
+      ws.send(JSON.stringify({ type: 'auth', name, password, room }));
     };
 
     ws.onmessage = (ev) => {
