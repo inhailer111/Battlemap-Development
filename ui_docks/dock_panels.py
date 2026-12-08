@@ -792,7 +792,13 @@ class DockPanelsMixin:
             lbl = f"{tok.name}{job_tag}"
         self.execute_dice_roll(expr, label=lbl)
 
-    def _broadcast_roll_entry(self, entry_html: str, status_msg: str):
+    def _broadcast_roll_entry(
+        self,
+        entry_html: str,
+        status_msg: str,
+        player_roller: str = "",
+        roll_source: str = "",
+    ):
         if not hasattr(self, "roll_history"):
             self.roll_history = []
         self.roll_history.append(entry_html)
@@ -802,9 +808,26 @@ class DockPanelsMixin:
             self.dice_log.append(entry_html)
         if getattr(self, "player_win", None) is not None and hasattr(self.player_win, "append_roll_entry"):
             self.player_win.append_roll_entry(entry_html, show_toast=True)
+        roller = str(player_roller or "").strip()
+        if roller:
+            gm_dock = getattr(self, "contagion_gm_dock", None)
+            if gm_dock is not None and hasattr(gm_dock, "log_player_roll"):
+                gm_dock.log_player_roll(roller, entry_html, source=roll_source)
+            if not status_msg.lower().startswith(roller.lower()):
+                status_msg = f"[PLAYER ROLL] {roller} — {status_msg}"
+            else:
+                status_msg = f"[PLAYER ROLL] {status_msg}"
         self.statusBar().showMessage(status_msg)
 
-    def execute_dice_roll(self, expr: str, label: str = "", adv_override: str = None, dc_override: int = None):
+    def execute_dice_roll(
+        self,
+        expr: str,
+        label: str = "",
+        adv_override: str = None,
+        dc_override: int = None,
+        player_roller: str = "",
+        roll_source: str = "",
+    ):
         if adv_override in ("normal", "adv", "dis"):
             adv_mode = adv_override
         else:
@@ -844,9 +867,22 @@ class DockPanelsMixin:
 
         prefix = f"<b>{label}:</b> " if label else ""
         entry = f"{prefix}{expr} &rarr; {total_html} <span style='color:#9ca3af;'>({breakdown})</span>"
-        self._broadcast_roll_entry(entry, f"Rolled {expr} = {total} ({breakdown})")
+        self._broadcast_roll_entry(
+            entry,
+            f"Rolled {expr} = {total} ({breakdown})",
+            player_roller=player_roller,
+            roll_source=roll_source,
+        )
 
-    def execute_opr_pool_roll(self, count: int, target: int = 4, modifier: int = 0, label: str = ""):
+    def execute_opr_pool_roll(
+        self,
+        count: int,
+        target: int = 4,
+        modifier: int = 0,
+        label: str = "",
+        player_roller: str = "",
+        roll_source: str = "",
+    ):
         succ, sixes, _rolls, breakdown = roll_d6_target_pool(count, target, modifier)
         col = "#22c55e" if succ > 0 else "#ef4444"
         six_tag = f" ({sixes}× 6!)" if sixes else ""
@@ -855,18 +891,42 @@ class DockPanelsMixin:
             f"{prefix}<span style='color:{col}; font-size:13px;'><b>{succ} SUCCESS{'ES' if succ != 1 else ''}{six_tag}</b></span> "
             f"<span style='color:#9ca3af;'>({breakdown})</span>"
         )
-        self._broadcast_roll_entry(entry, f"{label or 'OPR'}: {succ} successes ({breakdown})")
+        self._broadcast_roll_entry(
+            entry,
+            f"{label or 'OPR'}: {succ} successes ({breakdown})",
+            player_roller=player_roller,
+            roll_source=roll_source,
+        )
 
-    def execute_brp_roll(self, target_pct: int, bonus_dice: int = 0, label: str = ""):
+    def execute_brp_roll(
+        self,
+        target_pct: int,
+        bonus_dice: int = 0,
+        label: str = "",
+        player_roller: str = "",
+        roll_source: str = "",
+    ):
         roll, outcome, col, breakdown = roll_d100_skill(target_pct, bonus_dice)
         prefix = f"<b>{label or 'Skill Check'}:</b> "
         entry = (
             f"{prefix}<span style='color:{col}; font-size:13px;'><b>{roll:02d} [{outcome}]</b></span> "
             f"<span style='color:#9ca3af;'>({breakdown})</span>"
         )
-        self._broadcast_roll_entry(entry, f"{label or 'BRP'}: {roll:02d} [{outcome}]")
+        self._broadcast_roll_entry(
+            entry,
+            f"{label or 'BRP'}: {roll:02d} [{outcome}]",
+            player_roller=player_roller,
+            roll_source=roll_source,
+        )
 
-    def execute_contagion_damage_roll(self, weapon_class: str, flat_bonus: int = 0, label: str = ""):
+    def execute_contagion_damage_roll(
+        self,
+        weapon_class: str,
+        flat_bonus: int = 0,
+        label: str = "",
+        player_roller: str = "",
+        roll_source: str = "",
+    ):
         dice_rules = self.ruleset_manager.get_dice_rules()
         wtable = dice_rules.get("weapon_classes") if isinstance(dice_rules, dict) else None
         dmg, raw, tier_name, tier_col, breakdown = roll_contagion_damage(weapon_class, flat_bonus, weapon_table=wtable)
@@ -876,7 +936,12 @@ class DockPanelsMixin:
             f"<span style='color:{tier_col}; font-weight:bold;'>[{tier_name}]</span> "
             f"<span style='color:#9ca3af;'>({breakdown})</span>"
         )
-        self._broadcast_roll_entry(entry, f"Contagion Damage ({weapon_class}): {dmg} DMG ({breakdown})")
+        self._broadcast_roll_entry(
+            entry,
+            f"Contagion Damage ({weapon_class}): {dmg} DMG ({breakdown})",
+            player_roller=player_roller,
+            roll_source=roll_source,
+        )
 
     def refresh_token_list(self):
         toks = [it for it in self.scene.items() if isinstance(it, TokenItem)]

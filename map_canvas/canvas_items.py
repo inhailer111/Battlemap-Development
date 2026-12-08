@@ -189,6 +189,7 @@ class TokenItem(Snappy, QGraphicsItem):
         self.floor = "1F"
         self._pix = QPixmap(self.image_path) if self.image_path else QPixmap()
         self._D = self.enlarged()
+        self._brect = self._compute_brect()
         self.setFlags(QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable |
                       QGraphicsItem.ItemSendsGeometryChanges)
         self.setZValue(10)
@@ -225,6 +226,7 @@ class TokenItem(Snappy, QGraphicsItem):
             self.profile = dict(d["profile"])
         self._pix = QPixmap(self.image_path) if self.image_path else QPixmap()
         self._D = self.enlarged()
+        self._brect = self._compute_brect()
         self.update()
 
     def to_dict(self):
@@ -247,18 +249,22 @@ class TokenItem(Snappy, QGraphicsItem):
         tv = Tokens.min_tv / Zoom.tv if Zoom.tv > 0 else 0
         return max(d, Tokens.min_dm / max(Zoom.dm, 1e-9), tv)
 
+    def _compute_brect(self):
+        d, D = self.size * CELL, self._D
+        aura_r = (d / 2 + self.aura_ft * UNITS_PER_FT) if self.aura_ft > 0 else 0
+        half = max(D / 2, aura_r)
+        return QRectF(d / 2 - half - CELL / 2 - 4, d / 2 - half - 4, half * 2 + CELL + 8, half * 2 + 28)
+
     def refresh_geometry(self):
         big = self.enlarged()
         if abs(big - self._D) > 1e-6:
             self.prepareGeometryChange()
             self._D = big
+            self._brect = self._compute_brect()
             self.update()
 
     def boundingRect(self):
-        d, D = self.size * CELL, self._D
-        aura_r = (d / 2 + self.aura_ft * UNITS_PER_FT) if self.aura_ft > 0 else 0
-        half = max(D / 2, aura_r)
-        return QRectF(d / 2 - half - CELL / 2 - 4, d / 2 - half - 4, half * 2 + CELL + 8, half * 2 + 28)
+        return self._brect
 
     def shape(self):
         p = QPainterPath()
@@ -601,9 +607,10 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
                 path.lineTo(p)
         self.setPath(path)
         self.setPen(QPen(QColor("#f59e0b"), 8))
+        self._brect = super().boundingRect().adjusted(-28, -24, 28, 24)
 
     def boundingRect(self):
-        return super().boundingRect().adjusted(-28, -24, 28, 24)
+        return self._brect
 
     def shape(self):
         st = QPainterPathStroker()
@@ -673,15 +680,26 @@ class BuildingItem(Snappy, QGraphicsItem):
             self.setRotation(self.angle)
 
     def world_corners(self):
+        if abs(self.angle) <= 1e-4:
+            p = self.pos()
+            x, y = p.x(), p.y()
+            w, h = self.w, self.h
+            return ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
         pts = [
             self.mapToScene(QPointF(0.0, 0.0)),
             self.mapToScene(QPointF(self.w, 0.0)),
             self.mapToScene(QPointF(self.w, self.h)),
             self.mapToScene(QPointF(0.0, self.h)),
         ]
-        return [(pt.x(), pt.y()) for pt in pts]
+        return ((pts[0].x(), pts[0].y()), (pts[1].x(), pts[1].y()),
+                (pts[2].x(), pts[2].y()), (pts[3].x(), pts[3].y()))
 
     def contains_scene_point(self, pt: QPointF) -> bool:
+        if abs(self.angle) <= 1e-4:
+            p = self.pos()
+            lx = pt.x() - p.x()
+            ly = pt.y() - p.y()
+            return 0.0 <= lx <= self.w and 0.0 <= ly <= self.h
         lp = self.mapFromScene(pt)
         return 0.0 <= lp.x() <= self.w and 0.0 <= lp.y() <= self.h
 
@@ -989,16 +1007,16 @@ class PropItem(Snappy, QGraphicsItem):
             return
         pm = get_prop_pixmap(self.kind)
         if pm is not None and not pm.isNull():
-            p.drawPixmap(QRectF(0, 0, self.w, self.h), pm, QRectF(pm.rect()))
+            p.drawPixmap(self._r_dst, pm, QRectF(pm.rect()))
         else:
             p.setBrush(QColor("#888888"))
             p.setPen(QPen(QColor("#222222"), 2))
-            p.drawRect(QRectF(0, 0, self.w, self.h))
+            p.drawRect(self._r_dst)
         if self.isSelected() and not on_tv:
             sel_pen = _shared_pens()[0]
             p.setPen(sel_pen)
             p.setBrush(Qt.NoBrush)
-            p.drawRect(QRectF(0, 0, self.w, self.h))
+            p.drawRect(self._r_dst)
 
 
 class RevealItem(TerrainItem):

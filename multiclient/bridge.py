@@ -13,7 +13,7 @@ from map_canvas.overlays import Chalk, MoveCommand, ToggleDoorCommand
 from multiclient.protocol import DEFAULT_PORT, detect_lan_ip, generate_password
 from multiclient.relay_client import RelayHostClient
 from multiclient.server import MultiClientServer
-from multiclient.state_serializer import serialize_player_state_json
+from multiclient.state_serializer import compute_state_fingerprint, serialize_player_state_json
 from multiclient.upnp import close_upnp_port, open_upnp_port
 
 
@@ -32,6 +32,8 @@ class MultiClientBridge(QObject):
         super().__init__(parent or main_window)
         self.main = main_window
         self._last_json = ""
+        self._last_fp = None
+        self._nav_skip_tick = 0
         self.password = generate_password(6)
         self.port = DEFAULT_PORT
         self.mode = "lan"  # "lan" | "upnp" | "relay"
@@ -88,6 +90,7 @@ class MultiClientBridge(QObject):
             self.relay_url = str(relay_url).strip()
 
         self.status_note = ""
+        self._last_fp = compute_state_fingerprint(self.main)
         snap = serialize_player_state_json(self.main)
         self._last_json = snap
 
@@ -139,6 +142,7 @@ class MultiClientBridge(QObject):
         if self.relay_client.is_running:
             self.relay_client.stop()
         self._last_json = ""
+        self._last_fp = None
         self.join_url = ""
         self.status_note = ""
         self.serverStateChanged.emit(False)
@@ -151,10 +155,30 @@ class MultiClientBridge(QObject):
     def push_state_if_changed(self, force: bool = False):
         if not self.server.is_running:
             return
+        # Zero main-thread CPU cost while hosting with no remote clients connected!
+        if not force:
+            sessions = self.server.list_sessions()
+            if not any(s.authenticated for s in sessions):
+                return
+            # Avoid stuttering DM pan/zoom drags: push at half rate (~4 Hz) while navigating, full rate on settle
+            if getattr(getattr(self.main, "view", None), "_is_navigating", False):
+                self._nav_skip_tick = (self._nav_skip_tick + 1) % 2
+                if self._nav_skip_tick != 0:
+                    return
+            try:
+                fp = compute_state_fingerprint(self.main)
+                if fp == self._last_fp:
+                    return
+            except Exception:
+                fp = None
+        else:
+            fp = None
         try:
             snap = serialize_player_state_json(self.main)
         except Exception:
             return
+        if fp is not None:
+            self._last_fp = fp
         if force or snap != self._last_json:
             self._last_json = snap
             self.server.broadcast_state(snap)
@@ -191,7 +215,9 @@ class MultiClientBridge(QObject):
             extra = str(payload.get("label", "")).strip()[:32]
             lbl = f"{sess.name} ({extra})" if extra else sess.name
             if hasattr(self.main, "execute_dice_roll"):
-                self.main.execute_dice_roll(formula, label=lbl)
+                self.main.execute_dice_roll(
+                    formula, label=lbl, player_roller=sess.name, roll_source="Web"
+                )
                 summary = self.main.roll_history[-1] if self.main.roll_history else f"{lbl} rolled {formula}"
                 self.server.broadcast_event({"type": "roll", "summary": str(summary)})
                 self.push_state_if_changed(force=True)

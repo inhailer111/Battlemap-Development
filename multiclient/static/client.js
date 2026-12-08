@@ -165,7 +165,7 @@
       }
       if (msg.type === 'ping') {
         pings.push({ x: msg.x, y: msg.y, color: msg.color || '#38bdf8', label: msg.label || 'Ping', t0: performance.now() });
-        requestAnimationFrame(render);
+        scheduleRender();
         return;
       }
       if (msg.type === 'roll') {
@@ -176,7 +176,7 @@
         state = msg;
         if (followGM && state.camera) fitCameraRect(state.camera);
         syncHud();
-        render();
+        scheduleRender();
       }
     };
 
@@ -268,6 +268,21 @@
     rulesBody.innerHTML = blocks.join('');
   }
 
+  let lastRollsKey = '';
+  let lastNotesKey = '';
+  let lastSheetsKey = '';
+  let lastRulesKey = '';
+  let renderPending = false;
+
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      render();
+    });
+  }
+
   function syncHud() {
     if (!state || !state.meta) return;
     const m = state.meta;
@@ -279,10 +294,26 @@
     hudTurn.textContent = m.turn || '';
 
     const rolls = state.rolls || [];
-    rollLog.innerHTML = rolls.slice().reverse().map(r => `<div class="roll-item">${escapeHtml(r)}</div>`).join('') || '<div class="roll-item">No rolls yet.</div>';
-    sharedNotes.textContent = state.notes || '(No shared notes yet)';
-    renderSheetTab();
-    renderRulesTab();
+    const rollsKey = rolls.length + '|' + (rolls[rolls.length - 1] || '');
+    if (rollsKey !== lastRollsKey) {
+      lastRollsKey = rollsKey;
+      rollLog.innerHTML = rolls.slice().reverse().map(r => `<div class="roll-item">${escapeHtml(r)}</div>`).join('') || '<div class="roll-item">No rolls yet.</div>';
+    }
+    const notesTxt = state.notes || '(No shared notes yet)';
+    if (notesTxt !== lastNotesKey) {
+      lastNotesKey = notesTxt;
+      sharedNotes.textContent = notesTxt;
+    }
+    const sheetsKey = JSON.stringify(state.sheets || []) + '|' + selectedSheetId;
+    if (sheetsKey !== lastSheetsKey) {
+      lastSheetsKey = sheetsKey;
+      renderSheetTab();
+    }
+    const rulesKey = JSON.stringify(state.ruleset_ref || {});
+    if (rulesKey !== lastRulesKey) {
+      lastRulesKey = rulesKey;
+      renderRulesTab();
+    }
   }
 
   function screenToWorld(sx, sy) {
@@ -353,9 +384,11 @@
     order.sort((a, b) => a[0] - b[0]);
 
     const matRGB = {
-      water: [46, 122, 204], bank: [136, 114, 78], road: [102, 108, 118],
+      water: [46, 122, 204], bank: [136, 120, 82],
+      road: [74, 80, 92], road_paved: [74, 80, 92], road_cobble: [142, 132, 114], road_dirt: [138, 110, 74],
       bridge: [152, 108, 64], cliff: [114, 96, 82], stone: [132, 138, 146],
-      snow: [216, 226, 238], grass: [82, 136, 66],
+      snow: [216, 226, 238], grass: [82, 136, 66], park_grass: [122, 180, 88],
+      town_turf: [104, 114, 72], forest: [56, 112, 62], farmland: [176, 158, 86], sand: [204, 186, 132],
     };
 
     for (const [, gx, gy] of order) {

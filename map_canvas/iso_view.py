@@ -6,7 +6,7 @@ diorama with sheer stratified cliffs, extruded architectural buildings, organic 
 flying token altitude, live Fog of War, Hill/Cliff/Ramp sculpt brushes, and a true 3D ruler.
 """
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF, Signal
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
     QPen, QPixmap, QPolygonF,
@@ -19,11 +19,84 @@ from map_canvas.canvas_items import (
     BuildingItem, DoorWallItem, FenceItem, PropItem, RoadItem, TerrainItem, TokenItem,
 )
 from map_canvas.elevation import (
-    Elevation, base_terrain_ft, building_height_ft, measure_distance_3d_ft,
-    sculpt_hill, sculpt_plateau, sculpt_ramp, FLOOR_ELEVATION_FT,
+    Elevation, base_terrain_ft, building_height_ft, collect_grading_context,
+    eval_content_aware_ft, measure_distance_3d_ft, sculpt_hill, sculpt_plateau,
+    sculpt_ramp, settlement_flatten_factor, FLOOR_ELEVATION_FT,
 )
 from map_canvas.vision import Vision
 from map_canvas.world_assets import Atlas
+
+
+def _clip_poly_to_box(pts, x0: float, y0: float, x1: float, y1: float):
+    """Sutherland-Hodgman polygon clip against axis-aligned box [x0, x1] x [y0, y1]."""
+    def _clip_edge(poly, inside_fn, intersect_fn):
+        if not poly:
+            return []
+        out = []
+        prev = poly[-1]
+        prev_in = inside_fn(prev)
+        for cur in poly:
+            cur_in = inside_fn(cur)
+            if cur_in:
+                if not prev_in:
+                    out.append(intersect_fn(prev, cur))
+                out.append(cur)
+            elif prev_in:
+                out.append(intersect_fn(prev, cur))
+            prev, prev_in = cur, cur_in
+        return out
+
+    def _ix(a, b, bx):
+        dx = b[0] - a[0]
+        t = (bx - a[0]) / dx if abs(dx) > 1e-9 else 0.0
+        return (bx, a[1] + t * (b[1] - a[1]))
+
+    def _iy(a, b, by):
+        dy = b[1] - a[1]
+        t = (by - a[1]) / dy if abs(dy) > 1e-9 else 0.0
+        return (a[0] + t * (b[0] - a[0]), by)
+
+    poly = list(pts)
+    poly = _clip_edge(poly, lambda p: p[0] >= x0, lambda a, b: _ix(a, b, x0))
+    poly = _clip_edge(poly, lambda p: p[0] <= x1, lambda a, b: _ix(a, b, x1))
+    poly = _clip_edge(poly, lambda p: p[1] >= y0, lambda a, b: _iy(a, b, y0))
+    poly = _clip_edge(poly, lambda p: p[1] <= y1, lambda a, b: _iy(a, b, y1))
+    return poly
+
+
+def _clip_seg_to_box(ax: float, ay: float, bx: float, by: float, x0: float, y0: float, x1: float, y1: float):
+    """Liang-Barsky segment clip against [x0, x1] x [y0, y1]. Returns (cx0, cy0, cx1, cy1) or None."""
+    dx, dy = bx - ax, by - ay
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, ax - x0), (dx, x1 - ax), (-dy, ay - y0), (dy, y1 - ay)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy)
+
+
+_TERRAIN_TO_ISO_MAT = {
+    "Grass": "park_grass",
+    "Forest": "forest",
+    "Water": "water",
+    "Sand": "sand",
+    "Farmland": "farmland",
+    "Scrub": "bank",
+    "Rock": "stone",
+    "Snow": "snow",
+}
 
 
 def _hash2(a: int, b: int, s: int = 17) -> float:
@@ -54,7 +127,37 @@ class IsoCanvas(QWidget):
         self.is_player = bool(is_player)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setMinimumSize(320, 240)
+
+        # Shared pre-allocated fonts (avoid constructing QFont/QFontMetricsF inside paintEvent!)
+        self._font_bld = QFont()
+        self._font_bld.setBold(True)
+        self._font_bld.setPixelSize(10)
+        self._font_badge = QFont()
+        self._font_badge.setBold(True)
+        self._font_badge.setPixelSize(10)
+        self._fm_badge = QFontMetricsF(self._font_badge)
+        self._font_ruler = QFont()
+        self._font_ruler.setBold(True)
+        self._font_ruler.setPixelSize(12)
+        self._fm_ruler = QFontMetricsF(self._font_ruler)
+        self._font_ruler_z = QFont()
+        self._font_ruler_z.setBold(True)
+        self._font_ruler_z.setPixelSize(11)
+        self._fm_ruler_z = QFontMetricsF(self._font_ruler_z)
+        self._font_tok_cache = {}
+
+        # Smooth fast-zoom settle timer & throttled Player Iso sync timer
+        self._is_zooming = False
+        self._zoom_settle_timer = QTimer(self)
+        self._zoom_settle_timer.setSingleShot(True)
+        self._zoom_settle_timer.setInterval(110)
+        self._zoom_settle_timer.timeout.connect(self._on_zoom_settled)
+        self._sync_throttle_timer = QTimer(self)
+        self._sync_throttle_timer.setSingleShot(True)
+        self._sync_throttle_timer.setInterval(33)
+        self._sync_throttle_timer.timeout.connect(self.stateSynced.emit)
 
         # Encounter slice geometry (in 5 ft grid cells)
         self.origin_gx = -11
@@ -80,11 +183,30 @@ class IsoCanvas(QWidget):
 
         # Cached terrain grid + pre-rendered terrain QPixmap
         self._verts = []      # (N+1) x (N+1) absolute feet
+        self._surf_z = []     # N x N precomputed surface elevation (ground or roof) for O(1) picking/tokens
         self._tiles = []      # N x N dicts: mat, tint, tuft, flower, pebble
+        self._arena_blds = [] # [(bminx_ft, bminy_ft, bmaxx_ft, bmaxy_ft, b)]
+        self._road_centerlines = []  # list of (style, (gx0, gy0, gx1, gy1)) clipped to [0, N]
         self._base_min_ft = 0.0
         self._max_rel_ft = 20.0
+        self._avg_rel_ft = 0.0
         self._terrain_pm = None
         self._terrain_key = None
+        self._terrain_bx0 = 0.0
+        self._terrain_by0 = 0.0
+        self._terrain_tw = 0.0
+        self._static_occluders = []  # [(depth, kind_str, item, rx0, ry0, rx1, ry1)] relative to (ox, oy)
+        self._arena_tokens = []      # cached TokenItem list refreshed on scene_sig change
+        self._arena_tokens_sig = None
+
+    def _on_zoom_settled(self):
+        self._is_zooming = False
+        self.update()
+        self.stateSynced.emit()
+
+    def _schedule_sync(self):
+        if not self._sync_throttle_timer.isActive():
+            self._sync_throttle_timer.start()
 
     # ---- Slice framing & terrain sampling
     def auto_grid_size(self) -> int:
@@ -128,51 +250,101 @@ class IsoCanvas(QWidget):
         self.ruler_b = other.ruler_b
         if changed_bounds or not self._verts:
             self.rebuild_terrain()
-        else:
-            self._terrain_key = None
         self.update()
 
     def rebuild_terrain(self):
-        """Sample the (N+1)x(N+1) heightfield + road/water/cliff materials from Atlas + 2D scene items."""
+        """Sample the content-aware (N+1)x(N+1) heightfield + road/park/water/cliff materials from Atlas + 2D scene."""
         n = self.grid_n
         world = Atlas.current
         ox_ft = self.origin_gx * 5.0
         oy_ft = self.origin_gy * 5.0
+        upf = UNITS_PER_FT
         arena_rect_u = QRectF(
-            ox_ft * UNITS_PER_FT,
-            oy_ft * UNITS_PER_FT,
-            n * 5.0 * UNITS_PER_FT,
-            n * 5.0 * UNITS_PER_FT,
+            ox_ft * upf,
+            oy_ft * upf,
+            n * 5.0 * upf,
+            n * 5.0 * upf,
         )
 
-        # Gather roads, water terrains, and buildings in this slice once for fast material classification
+        # Build shared content-aware grading context once (smooth towns, flat cross-section roads, graded building pads)
         flr = Floors.active
-        roads, waters, blds = [], [], []
+        ctx = collect_grading_context(
+            self.scene, ox_ft, oy_ft, ox_ft + n * 5.0, oy_ft + n * 5.0, world=world, active_floor=flr
+        )
+
+        # Gather ALL active-floor roads, painted TerrainItems (parks/forests/sand/water/etc.), and world highways
+        roads = []        # (QPainterPath, QRectF, style_str)
+        terrains = []     # (QPainterPath, QRectF, terrain_name)
+        waters = []       # (QPainterPath, QRectF)
+        centerlines = []  # (style_str, (gx0, gy0, gx1, gy1))
         if self.scene is not None:
             for it in self.scene.items(arena_rect_u.adjusted(-60, -60, 60, 60)):
                 if (getattr(it, "floor", "1F") or "1F") != flr:
                     continue
                 if isinstance(it, RoadItem):
-                    roads.append(it.shape().translated(it.pos()))
-                elif isinstance(it, TerrainItem) and getattr(it, "terrain", "") == "Water":
-                    waters.append(it.shape().translated(it.pos()))
-                elif isinstance(it, BuildingItem):
-                    blds.append(it)
+                    rp = it.shape().translated(it.pos())
+                    rstyle = str(getattr(it, "style", "Paved") or "Paved")
+                    roads.append((rp, rp.boundingRect(), rstyle))
+                    pos = it.pos()
+                    pts = it.pts
+                    for k in range(len(pts) - 1):
+                        g0 = self._scene_to_local_grid(pts[k].x() + pos.x(), pts[k].y() + pos.y())
+                        g1 = self._scene_to_local_grid(pts[k + 1].x() + pos.x(), pts[k + 1].y() + pos.y())
+                        cl = _clip_seg_to_box(g0[0], g0[1], g1[0], g1[1], 0.0, 0.0, float(n), float(n))
+                        if cl is not None:
+                            centerlines.append((rstyle, cl))
+                elif isinstance(it, TerrainItem):
+                    tname = str(getattr(it, "terrain", "Grass") or "Grass")
+                    tpath = (
+                        it.path().translated(it.pos())
+                        if getattr(it, "mode", "brush") == "rect"
+                        else it.shape().translated(it.pos())
+                    )
+                    tb = tpath.boundingRect()
+                    terrains.append((tpath, tb, tname))
+                    if tname == "Water":
+                        waters.append((tpath, tb))
+
+        # World highways passing through arena (for areas outside scene RoadItems)
+        world_road_segs = []
+        if world is not None and hasattr(world, "roads_in_rect"):
+            try:
+                for rd in world.roads_in_rect(ox_ft - 60.0, oy_ft - 60.0, ox_ft + n * 5.0 + 60.0, oy_ft + n * 5.0 + 60.0):
+                    rpts = rd.get("pts", [])
+                    hw = max(6.0, float(rd.get("width", 20.0) or 20.0) * 0.5)
+                    rstyle = str(rd.get("style", "Paved") or "Paved")
+                    for k in range(len(rpts) - 1):
+                        ax, ay = float(rpts[k][0]), float(rpts[k][1])
+                        bx, by = float(rpts[k + 1][0]), float(rpts[k + 1][1])
+                        dx, dy = bx - ax, by - ay
+                        world_road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, rstyle))
+                        cl = _clip_seg_to_box(
+                            (ax - ox_ft) / 5.0, (ay - oy_ft) / 5.0,
+                            (bx - ox_ft) / 5.0, (by - oy_ft) / 5.0,
+                            0.0, 0.0, float(n), float(n),
+                        )
+                        if cl is not None:
+                            centerlines.append((rstyle, cl))
+            except Exception:
+                pass
 
         verts = []
         lo_h = 1e9
         hi_h = -1e9
         for j in range(n + 1):
             fy = oy_ft + j * 5.0
+            py_u = fy * upf
             row = []
             for i in range(n + 1):
                 fx = ox_ft + i * 5.0
-                h = base_terrain_ft(fx, fy, world)
-                pt_u = QPointF(fx * UNITS_PER_FT, fy * UNITS_PER_FT)
-                in_water = any(wp.contains(pt_u) for wp in waters)
-                on_road = any(rp.contains(pt_u) for rp in roads)
-                if in_water and not on_road:
-                    h -= 5.0
+                h = eval_content_aware_ft(fx, fy, world, ctx=ctx)
+                if waters:
+                    pt_u = QPointF(fx * upf, py_u)
+                    in_water = any(wb.contains(pt_u) and wp.contains(pt_u) for wp, wb in waters)
+                    if in_water:
+                        on_road = any(rb.contains(pt_u) and rp.contains(pt_u) for rp, rb, _ in roads)
+                        if not on_road:
+                            h -= 4.5
                 row.append(h)
                 if h < lo_h:
                     lo_h = h
@@ -180,45 +352,93 @@ class IsoCanvas(QWidget):
                     hi_h = h
             verts.append(row)
 
-        # Gently grade ground flat directly underneath each building footprint so walls sit flush!
-        for b in blds:
-            bc = b.sceneBoundingRect().center()
-            b_base = base_terrain_ft(bc.x() / UNITS_PER_FT, bc.y() / UNITS_PER_FT, world)
-            for j in range(n + 1):
-                fy = oy_ft + j * 5.0
-                for i in range(n + 1):
-                    fx = ox_ft + i * 5.0
-                    if b.contains_scene_point(QPointF(fx * UNITS_PER_FT, fy * UNITS_PER_FT)):
-                        verts[j][i] = b_base
+        has_terrain_fn = world is not None and hasattr(world, "terrain") and callable(world.terrain)
+        has_biome_fn = world is not None and hasattr(world, "biome") and callable(world.biome)
+        has_is_water = world is not None and hasattr(world, "is_water") and callable(world.is_water)
+        has_biome_at = world is not None and hasattr(world, "biome_at") and callable(world.biome_at)
+        in_town_area = bool(ctx["settlements"] or len(ctx["buildings"]) >= 2)
 
         tiles = []
         for j in range(n):
             row = []
             fy_c = oy_ft + (j + 0.5) * 5.0
+            py_u = fy_c * upf
             for i in range(n):
                 fx_c = ox_ft + (i + 0.5) * 5.0
-                pt_u = QPointF(fx_c * UNITS_PER_FT, fy_c * UNITS_PER_FT)
-                on_road = any(rp.contains(pt_u) for rp in roads)
-                in_water = any(wp.contains(pt_u) for wp in waters)
-                if not in_water and world is not None and hasattr(world, "is_water"):
-                    in_water = bool(world.is_water(fx_c, fy_c))
+                pt_u = QPointF(fx_c * upf, py_u)
+
+                # 1. Check scene RoadItems & world highways
+                road_style = None
+                for rp, rb, rstyle in roads:
+                    if rb.contains(pt_u) and rp.contains(pt_u):
+                        road_style = rstyle
+                        break
+                if road_style is None and world_road_segs:
+                    for ax, ay, dx, dy, l2, hw, rstyle in world_road_segs:
+                        if l2 < 1e-6:
+                            d2 = (fx_c - ax) ** 2 + (fy_c - ay) ** 2
+                        else:
+                            u = max(0.0, min(1.0, ((fx_c - ax) * dx + (fy_c - ay) * dy) / l2))
+                            d2 = (fx_c - (ax + u * dx)) ** 2 + (fy_c - (ay + u * dy)) ** 2
+                        if d2 <= hw * hw:
+                            road_style = rstyle
+                            break
+
+                # 2. Check painted TerrainItems (parks, grass, forest, water, sand, farmland, etc.)
+                painted_terrain = None
+                for tpath, tb, tname in terrains:
+                    if tb.contains(pt_u) and tpath.contains(pt_u):
+                        painted_terrain = tname
+                        break
+
+                in_water = (painted_terrain == "Water")
+                bname = None
+                if not in_water:
+                    if has_terrain_fn and has_biome_fn:
+                        we, wm = world.terrain(fx_c, fy_c)
+                        bname = world.biome(we, wm, fx_c, fy_c)
+                        if we < -0.42 or str(bname).lower() == "water":
+                            in_water = True
+                    elif has_is_water:
+                        in_water = bool(world.is_water(fx_c, fy_c))
+
                 h00, h10, h11, h01 = verts[j][i], verts[j][i + 1], verts[j + 1][i + 1], verts[j + 1][i]
                 slope = max(abs(h10 - h00), abs(h01 - h00), abs(h11 - h10), abs(h11 - h01))
 
-                if on_road and in_water:
+                if road_style is not None and in_water:
                     mat = "bridge"
-                elif on_road:
-                    mat = "road"
+                elif road_style is not None:
+                    rs_low = road_style.lower()
+                    if "dirt" in rs_low:
+                        mat = "road_dirt"
+                    elif "cobble" in rs_low:
+                        mat = "road_cobble"
+                    else:
+                        mat = "road_paved"
+                elif painted_terrain is not None:
+                    mat = _TERRAIN_TO_ISO_MAT.get(painted_terrain, "park_grass")
                 elif in_water:
                     mat = "water"
-                elif slope >= 9.5:
+                elif slope >= 11.5:
                     mat = "cliff"
                 else:
-                    bname = world.biome_at(fx_c, fy_c) if (world is not None and hasattr(world, "biome_at")) else "Grass"
+                    if bname is None:
+                        bname = world.biome_at(fx_c, fy_c) if has_biome_at else "Grass"
                     bl = str(bname).lower()
-                    if "rock" in bl or "snow" in bl or slope >= 5.5:
-                        mat = "stone" if "snow" not in bl else "snow"
-                    elif "sand" in bl or "scrub" in bl:
+                    t_flat = settlement_flatten_factor(fx_c, fy_c, world, settlements=ctx["settlements"]) if in_town_area else 0.0
+                    if "snow" in bl:
+                        mat = "snow"
+                    elif "forest" in bl:
+                        mat = "forest"
+                    elif "farm" in bl:
+                        mat = "farmland"
+                    elif "sand" in bl:
+                        mat = "sand"
+                    elif slope >= 8.0 or ("rock" in bl and t_flat < 0.45 and not in_town_area):
+                        mat = "stone"
+                    elif in_town_area or t_flat >= 0.45:
+                        mat = "town_turf"
+                    elif "scrub" in bl:
                         mat = "bank"
                     else:
                         mat = "grass"
@@ -229,15 +449,50 @@ class IsoCanvas(QWidget):
                     "mat": mat,
                     "slope": slope,
                     "tuft": _hash2(gx_abs, gy_abs, 101),
-                    "tint": (_hash2(gx_abs, gy_abs, 202) - 0.5) * 16.0,
-                    "flower": _hash2(gx_abs, gy_abs, 303) > 0.87 and mat == "grass",
+                    "tint": (_hash2(gx_abs, gy_abs, 202) - 0.5) * 14.0,
+                    "flower": _hash2(gx_abs, gy_abs, 303) > 0.87 and mat in ("grass", "park_grass"),
                 })
             tiles.append(row)
 
         self._verts = verts
         self._tiles = tiles
+        self._arena_blds = [
+            (bminx, bminy, bmaxx, bmaxy, b)
+            for bminx, bminy, bmaxx, bmaxy, _pad_h, b in ctx["buildings"]
+        ]
+        # Precompute N x N surface height table (ground + building roofs) for O(1) picking & token placement!
+        surf_z = []
+        rel_sum = 0.0
+        for j in range(n):
+            fy_c = oy_ft + (j + 0.5) * 5.0
+            py_u = fy_c * upf
+            srow = []
+            v0 = verts[j]
+            v1 = verts[j + 1]
+            for i in range(n):
+                fx_c = ox_ft + (i + 0.5) * 5.0
+                base = (v0[i] + v0[i + 1] + v1[i] + v1[i + 1]) * 0.25
+                z_val = base
+                if self._arena_blds:
+                    pt_u = None
+                    for bminx, bminy, bmaxx, bmaxy, b in self._arena_blds:
+                        if bminx <= fx_c <= bmaxx and bminy <= fy_c <= bmaxy:
+                            if pt_u is None:
+                                pt_u = QPointF(fx_c * upf, py_u)
+                            if b.contains_scene_point(pt_u):
+                                if getattr(b, "has_player_inside", False):
+                                    z_val = base + FLOOR_ELEVATION_FT.get(flr, 0.0)
+                                else:
+                                    z_val = base + building_height_ft(b)
+                                break
+                srow.append(z_val)
+                rel_sum += base
+            surf_z.append(srow)
+        self._surf_z = surf_z
+        self._road_centerlines = centerlines
         self._base_min_ft = lo_h if lo_h < 1e8 else 0.0
         self._max_rel_ft = max(15.0, (hi_h - self._base_min_ft) + 25.0)
+        self._avg_rel_ft = (rel_sum / max(1, n * n)) - self._base_min_ft
         self._terrain_key = None
 
     # ---- Projection math
@@ -300,55 +555,133 @@ class IsoCanvas(QWidget):
         return a * (1.0 - fy) + b * fy
 
     def _surface_ft_tile(self, gx: int, gy: int) -> float:
-        base = self._ground_ft_local(gx + 0.5, gy + 0.5)
-        sp = self._local_grid_to_scene(gx + 0.5, gy + 0.5)
-        flr = Floors.active
-        if self.scene is not None:
-            for it in self.scene.items(QRectF(sp.x() - 4, sp.y() - 4, 8, 8)):
-                if isinstance(it, BuildingItem) and (getattr(it, "floor", "1F") or "1F") == flr:
-                    if it.contains_scene_point(sp):
-                        if getattr(it, "has_player_inside", False):
-                            return base + FLOOR_ELEVATION_FT.get(flr, 0.0)
-                        return base + building_height_ft(it)
-        return base
+        if self._surf_z and 0 <= gy < len(self._surf_z) and 0 <= gx < len(self._surf_z[gy]):
+            if not self._arena_blds:
+                return self._surf_z[gy][gx]
+            # O(1) AABB check in pure Python so dynamic player-inside-building state stays live with zero scene.items() calls!
+            fx_c = (self.origin_gx + gx + 0.5) * 5.0
+            fy_c = (self.origin_gy + gy + 0.5) * 5.0
+            for bminx, bminy, bmaxx, bmaxy, b in self._arena_blds:
+                if bminx <= fx_c <= bmaxx and bminy <= fy_c <= bmaxy:
+                    pt_u = QPointF(fx_c * UNITS_PER_FT, fy_c * UNITS_PER_FT)
+                    if b.contains_scene_point(pt_u):
+                        base = self._ground_ft_local(gx + 0.5, gy + 0.5)
+                        if getattr(b, "has_player_inside", False):
+                            return base + FLOOR_ELEVATION_FT.get(Floors.active, 0.0)
+                        return base + building_height_ft(b)
+            return self._surf_z[gy][gx]
+        return self._ground_ft_local(gx + 0.5, gy + 0.5)
 
     def _vision_factor_scene(self, sp: QPointF) -> float:
         if not Vision.fog_on:
             return 1.0
         if not self.is_player and not Vision.show_on_dm:
             return 1.0
-        if Vision.visible.contains(sp):
-            return 1.0
-        if Vision.remember and Vision.seen.contains(sp):
-            return 0.62 if self.is_player else 0.78
+        if not Vision.visible_bbox.isEmpty() and Vision.visible_bbox.contains(sp):
+            if Vision.visible.contains(sp):
+                return 1.0
+        if Vision.remember:
+            eb = Vision.seen.controlPointRect()
+            if not eb.isEmpty() and eb.contains(sp) and Vision.seen.contains(sp):
+                return 0.62 if self.is_player else 0.78
         return 0.34 if self.is_player else 0.58
 
-    # ---- Cached terrain mesh renderer
+    # ---- Pan-independent cached diorama renderer (terrain + roads + static buildings/walls/props!)
+    def _scene_static_sig(self):
+        if self.scene is None:
+            return (0, 0, Floors.active, ())
+        undo_idx = self.main.undo.index() if hasattr(self.main, "undo") else 0
+        inside_ids = tuple(
+            id(b) for _, _, _, _, b in self._arena_blds if getattr(b, "has_player_inside", False)
+        )
+        return (len(self.scene.items()), undo_idx, Floors.active, inside_ids)
+
     def _ensure_terrain_cache(self, m):
-        w, h, tw, th, ft_z, ox, oy = m
-        iw, ih = max(1, int(round(w))), max(1, int(round(h)))
+        w, h, tw, th, ft_z, _ox, _oy = m
+        scene_sig = self._scene_static_sig()
         key = (
-            iw, ih, self.origin_gx, self.origin_gy, self.grid_n,
-            self.rot, round(self.zoom, 4), round(self.pan_x, 1), round(self.pan_y, 1),
+            self.origin_gx, self.origin_gy, self.grid_n,
+            self.rot, round(tw, 3), round(ft_z, 4),
             Elevation.version, Vision.version, Vision.fog_on, Vision.night,
-            Vision.show_on_dm, Vision.remember, self.is_player,
+            Vision.show_on_dm, Vision.remember, self.is_player, scene_sig,
         )
         if self._terrain_key == key and self._terrain_pm is not None:
             return
-
-        pm = QPixmap(iw, ih)
-        pm.fill(QColor("#0a1020" if Vision.night else "#0c111c"))
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing, True)
 
         n = self.grid_n
         verts = self._verts
         tiles = self._tiles
         if not verts:
-            p.end()
-            self._terrain_pm = pm
+            self._terrain_pm = None
+            self._static_occluders = []
             self._terrain_key = key
             return
+
+        # Gather static arena drawables (buildings, walls/fences, props) once per diorama cache build
+        arena_rect_u = QRectF(
+            self.origin_gx * 5.0 * UNITS_PER_FT,
+            self.origin_gy * 5.0 * UNITS_PER_FT,
+            n * 5.0 * UNITS_PER_FT,
+            n * 5.0 * UNITS_PER_FT,
+        )
+        flr = Floors.active
+        static_items = []
+        max_extrude_ft = 18.0
+        if self.scene is not None:
+            for it in self.scene.items(arena_rect_u):
+                if (getattr(it, "floor", "1F") or "1F") != flr:
+                    continue
+                if isinstance(it, BuildingItem):
+                    c_u = it.sceneBoundingRect().center()
+                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
+                    rx, ry = self._rot_pt(gx, gy)
+                    bh = building_height_ft(it)
+                    if bh > max_extrude_ft:
+                        max_extrude_ft = bh
+                    static_items.append((rx + ry - 0.15, "bld", it))
+                elif isinstance(it, (DoorWallItem, FenceItem)):
+                    c_u = it.sceneBoundingRect().center()
+                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
+                    rx, ry = self._rot_pt(gx, gy)
+                    static_items.append((rx + ry + 0.05, "wall", it))
+                elif isinstance(it, PropItem):
+                    c_u = it.sceneBoundingRect().center()
+                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
+                    if -0.2 <= gx <= n + 0.2 and -0.2 <= gy <= n + 0.2:
+                        rx, ry = self._rot_pt(gx, gy)
+                        static_items.append((rx + ry + 0.1, "prop", it))
+        static_items.sort(key=lambda t: t[0])
+
+        # Compute exact local bounding box of the projected diorama (with ox=0, oy=0) including extruded building roofs!
+        m0 = (w, h, tw, th, ft_z, 0.0, 0.0)
+        base_cut = self._base_min_ft - 12.0
+        min_x = 1e9
+        max_x = -1e9
+        min_y = 1e9
+        max_y = -1e9
+        for j in range(n + 1):
+            row_v = verts[j]
+            for i in range(n + 1):
+                pt_top = self._proj(i, j, row_v[i], m0)
+                pt_bot = self._proj(i, j, base_cut, m0)
+                if pt_top.x() < min_x: min_x = pt_top.x()
+                if pt_top.x() > max_x: max_x = pt_top.x()
+                if pt_top.y() < min_y: min_y = pt_top.y()
+                if pt_bot.y() > max_y: max_y = pt_bot.y()
+        pad_x = 40.0
+        pad_top = max(44.0, max_extrude_ft * ft_z + 28.0)
+        pad_bot = 24.0
+        bx0 = math.floor(min_x - pad_x)
+        by0 = math.floor(min_y - pad_top)
+        pw = max(1, int(math.ceil(max_x + pad_x - bx0)))
+        ph = max(1, int(math.ceil(max_y + pad_bot - by0)))
+
+        pm = QPixmap(pw, ph)
+        # Opaque fill matching the canvas backdrop makes blitting a raw memcpy (4-6x faster than alpha-blending ARGB!)
+        pm.fill(QColor("#0a1020" if Vision.night else "#0c111c"))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        ml = (w, h, tw, th, ft_z, -bx0, -by0)
 
         # 1. Depth-sorted terrain quads (smooth contoured slopes + crisp stratified sheer cliffs!)
         order = []
@@ -365,16 +698,17 @@ class IsoCanvas(QWidget):
         night_b = 1.05 if Vision.night else 1.0
 
         grid_pen = QPen(QColor(15, 23, 42, 42), 0.75)
+        road_grid_pen = QPen(QColor(15, 23, 42, 22), 0.65)
         strata_pen = QPen(QColor(24, 16, 10, 125), 1.15)
         lip_pen = QPen(QColor(15, 10, 6, 160), 1.5)
 
         for _, gx, gy in order:
             t = tiles[gy][gx]
             h00, h10, h11, h01 = verts[gy][gx], verts[gy][gx + 1], verts[gy + 1][gx + 1], verts[gy + 1][gx]
-            p00 = self._proj(gx, gy, h00, m)
-            p10 = self._proj(gx + 1, gy, h10, m)
-            p11 = self._proj(gx + 1, gy + 1, h11, m)
-            p01 = self._proj(gx, gy + 1, h01, m)
+            p00 = self._proj(gx, gy, h00, ml)
+            p10 = self._proj(gx + 1, gy, h10, ml)
+            p11 = self._proj(gx + 1, gy + 1, h11, ml)
+            p01 = self._proj(gx, gy + 1, h01, ml)
 
             sx = ((h10 - h00) + (h11 - h01)) * 0.5
             sy = ((h01 - h00) + (h11 - h10)) * 0.5
@@ -387,14 +721,33 @@ class IsoCanvas(QWidget):
             shade = ndotl * vis
 
             mat = t["mat"]
+            is_road_mat = False
             if mat == "water":
                 r, g, b = 46, 122, 204
-            elif mat == "bank":
-                r, g, b = 136, 114, 78
-            elif mat == "road":
-                r, g, b = 102, 108, 118
+            elif mat in ("road", "road_paved"):
+                r, g, b = 74, 80, 92
+                is_road_mat = True
+            elif mat == "road_cobble":
+                r, g, b = 142, 132, 114
+                is_road_mat = True
+            elif mat == "road_dirt":
+                r, g, b = 138, 110, 74
+                is_road_mat = True
             elif mat == "bridge":
                 r, g, b = 152, 108, 64
+                is_road_mat = True
+            elif mat == "park_grass":
+                r, g, b = 122, 180, 88
+            elif mat == "town_turf":
+                r, g, b = 104, 114, 72
+            elif mat == "forest":
+                r, g, b = 56, 112, 62
+            elif mat == "farmland":
+                r, g, b = 176, 158, 86
+            elif mat == "sand":
+                r, g, b = 204, 186, 132
+            elif mat == "bank":
+                r, g, b = 136, 120, 82
             elif mat == "cliff":
                 r, g, b = 114, 96, 82
             elif mat == "stone":
@@ -408,8 +761,9 @@ class IsoCanvas(QWidget):
                 b = 60 + min(18.0, rel_h * 0.4)
 
             quad = QPolygonF([p00, p10, p11, p01])
-            p.setPen(grid_pen)
-            p.setBrush(_shade_color(r * night_r, g * night_g, b * night_b, shade, t["tint"] * vis))
+            p.setPen(road_grid_pen if is_road_mat else grid_pen)
+            tile_tint = (t["tint"] * 0.35 if is_road_mat else t["tint"]) * vis
+            p.setBrush(_shade_color(r * night_r, g * night_g, b * night_b, shade, tile_tint))
             p.drawPolygon(quad)
 
             cx = (p00.x() + p10.x() + p11.x() + p01.x()) * 0.25
@@ -432,16 +786,39 @@ class IsoCanvas(QWidget):
                 p.setPen(QPen(QColor(54, 32, 14, int(115 * vis)), 1.1))
                 p.drawLine(QPointF((p00.x() + p01.x()) * 0.5, (p00.y() + p01.y()) * 0.5),
                            QPointF((p10.x() + p11.x()) * 0.5, (p10.y() + p11.y()) * 0.5))
-            elif mat == "grass" and t["tuft"] > 0.55:
+            elif mat in ("grass", "park_grass", "forest", "town_turf") and t["tuft"] > 0.58:
                 p.setPen(Qt.NoPen)
-                p.setBrush(_shade_color(56 * night_r, 104 * night_g, 44 * night_b, shade))
+                tr_g = 112 if mat == "park_grass" else 102
+                p.setBrush(_shade_color(56 * night_r, tr_g * night_g, 44 * night_b, shade))
                 p.drawEllipse(QPointF(cx + (t["tuft"] - 0.75) * 7.0, cy), 2.1, 1.1)
                 if t["flower"]:
                     p.setBrush(QColor(254, 240, 138, int(210 * vis)))
                     p.drawRect(QRectF(cx + 1.5, cy - 1.5, 2.0, 2.0))
 
+        # 1b. Crisp dashed centerlines projected onto paved roads (following road elevation!)
+        if self._road_centerlines:
+            dash_pen = QPen(QColor(241, 245, 249, 175), max(1.2, 1.5 * self.zoom), Qt.DashLine)
+            dash_pen.setDashPattern([4.0, 4.0])
+            p.setPen(dash_pen)
+            p.setBrush(Qt.NoBrush)
+            for rstyle, (gx0, gy0, gx1, gy1) in self._road_centerlines:
+                if "paved" not in rstyle.lower():
+                    continue
+                seg_len = math.hypot(gx1 - gx0, gy1 - gy0)
+                steps = max(1, int(math.ceil(seg_len / 1.5)))
+                path = QPainterPath()
+                for s_i in range(steps + 1):
+                    frac = s_i / steps
+                    gx = gx0 + (gx1 - gx0) * frac
+                    gy = gy0 + (gy1 - gy0) * frac
+                    pt_p = self._proj(gx, gy, self._ground_ft_local(gx, gy) + 0.15, ml)
+                    if s_i == 0:
+                        path.moveTo(pt_p)
+                    else:
+                        path.lineTo(pt_p)
+                p.drawPath(path)
+
         # 2. Earthy cross-section diorama skirt along the two forward edges (with 5 ft contour marks!)
-        base_cut = self._base_min_ft - 12.0
         edge_a, edge_b = [], []
         for i in range(n + 1):
             if self.rot == 0:
@@ -464,10 +841,10 @@ class IsoCanvas(QWidget):
             for idx in range(len(pts) - 1):
                 x0, y0 = pts[idx]
                 x1, y1 = pts[idx + 1]
-                p0 = self._proj(x0, y0, verts[y0][x0], m)
-                p1 = self._proj(x1, y1, verts[y1][x1], m)
-                b0 = self._proj(x0, y0, base_cut, m)
-                b1 = self._proj(x1, y1, base_cut, m)
+                p0 = self._proj(x0, y0, verts[y0][x0], ml)
+                p1 = self._proj(x1, y1, verts[y1][x1], ml)
+                b0 = self._proj(x0, y0, base_cut, ml)
+                b1 = self._proj(x1, y1, base_cut, ml)
                 grad = QLinearGradient(0, p0.y(), 0, b0.y())
                 grad.setColorAt(0.0, c_top)
                 grad.setColorAt(1.0, c_bot)
@@ -480,22 +857,67 @@ class IsoCanvas(QWidget):
                 z_hi = min(verts[y0][x0], verts[y1][x1])
                 z_cur = z_lo
                 while z_cur < z_hi:
-                    p.drawLine(self._proj(x0, y0, z_cur, m), self._proj(x1, y1, z_cur, m))
+                    p.drawLine(self._proj(x0, y0, z_cur, ml), self._proj(x1, y1, z_cur, ml))
                     z_cur += 5.0
+
+        # 3. Bake static buildings, walls/fences, and props right into the cached diorama QPixmap!
+        # Record their screen-relative bounding boxes so paintEvent only overdraws 0-2 foreground occluders over tokens!
+        occluders = []
+        nf = float(n)
+        for depth, kind, it in static_items:
+            if kind == "bld":
+                self._draw_building(p, it, ml)
+                raw_c = [self._scene_to_local_grid(x, y) for x, y in it.world_corners()]
+                clipped = _clip_poly_to_box(raw_c, 0.0, 0.0, nf, nf)
+                if len(clipped) >= 3:
+                    czs = [self._ground_ft_local(gx, gy) for gx, gy in clipped]
+                    bz, tz = min(czs), max(czs) + building_height_ft(it)
+                    pts_b = [self._proj(gx, gy, bz, m0) for gx, gy in clipped]
+                    pts_t = [self._proj(gx, gy, tz, m0) for gx, gy in clipped]
+                    xs = [pt.x() for pt in pts_b] + [pt.x() for pt in pts_t]
+                    ys = [pt.y() for pt in pts_b] + [pt.y() for pt in pts_t]
+                    occluders.append((depth, "bld", it, min(xs) - 8.0, min(ys) - 16.0, max(xs) + 8.0, max(ys) + 8.0))
+            elif kind == "wall":
+                self._draw_wall_or_fence(p, it, ml)
+                pts = getattr(it, "pts", None) or []
+                if len(pts) >= 2:
+                    pos = it.pos()
+                    gpts = [self._scene_to_local_grid(pt.x() + pos.x(), pt.y() + pos.y()) for pt in pts]
+                    proj_b = [self._proj(gx, gy, self._ground_ft_local(gx, gy), m0) for gx, gy in gpts]
+                    proj_t = [self._proj(gx, gy, self._ground_ft_local(gx, gy) + 10.0, m0) for gx, gy in gpts]
+                    xs = [pt.x() for pt in proj_b] + [pt.x() for pt in proj_t]
+                    ys = [pt.y() for pt in proj_b] + [pt.y() for pt in proj_t]
+                    occluders.append((depth, "wall", it, min(xs) - 6.0, min(ys) - 6.0, max(xs) + 6.0, max(ys) + 6.0))
+            else:
+                self._draw_prop(p, it, ml)
+                c_u = it.sceneBoundingRect().center()
+                gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
+                pt = self._proj(gx, gy, self._ground_ft_local(gx, gy), m0)
+                sc = max(0.65, min(1.5, (it.w / (CELL * 1.4)))) * self.zoom
+                occluders.append((depth, "prop", it, pt.x() - 16.0 * sc, pt.y() - 28.0 * sc, pt.x() + 16.0 * sc, pt.y() + 8.0 * sc))
 
         p.end()
         self._terrain_pm = pm
+        self._terrain_bx0 = bx0
+        self._terrain_by0 = by0
+        self._terrain_tw = tw
+        self._static_occluders = occluders
         self._terrain_key = key
 
     # ---- Paint buildings, walls, trees, tokens, and 3D ruler
     def _draw_building(self, p: QPainter, b: BuildingItem, m):
         corners_u = b.world_corners()
-        g_corners = [self._scene_to_local_grid(x, y) for x, y in corners_u]
-        cx_g = sum(pt[0] for pt in g_corners) * 0.25
-        cy_g = sum(pt[1] for pt in g_corners) * 0.25
-        base_z = self._ground_ft_local(cx_g, cy_g)
+        raw_corners = [self._scene_to_local_grid(x, y) for x, y in corners_u]
+        # Clip footprint cleanly to diorama bounds [0, grid_n] x [0, grid_n] so edge buildings never float in space!
+        n_f = float(self.grid_n)
+        g_corners = _clip_poly_to_box(raw_corners, 0.0, 0.0, n_f, n_f)
+        if len(g_corners) < 3:
+            return
+        k_n = len(g_corners)
+        corner_zs = [self._ground_ft_local(gx, gy) for gx, gy in g_corners]
+        base_z = min(corner_zs)
         wall_h = building_height_ft(b)
-        top_z = base_z + wall_h
+        top_z = max(corner_zs) + wall_h
 
         sp_c = b.sceneBoundingRect().center()
         vis = self._vision_factor_scene(sp_c)
@@ -524,23 +946,33 @@ class IsoCanvas(QWidget):
             p.drawPolygon(QPolygonF(bot))
             p.setOpacity(0.32)
 
-        # Draw front-facing walls (2 edges with largest screen Y)
-        edges = sorted(
-            [(i, (i + 1) % 4, (bot[i].y() + bot[(i + 1) % 4].y()) * 0.5) for i in range(4)],
-            key=lambda e: e[2],
-        )
-        mid_x = sum(pt.x() for pt in bot) * 0.25
+        # Draw front-facing walls (outward normal pointing downward in screen space, works for any clipped convex polygon!)
+        # Ensure consistent screen-space winding (positive signed area = CW in Qt Y-down coords)
+        area2 = 0.0
+        for i in range(k_n):
+            j = (i + 1) % k_n
+            area2 += bot[i].x() * bot[j].y() - bot[j].x() * bot[i].y()
+        sign = 1.0 if area2 >= 0.0 else -1.0
+        mid_x = sum(pt.x() for pt in bot) / k_n
         _, _, _, _, ft_z, _, _ = m
-        for i, j, _ in edges[2:]:
+        for i in range(k_n):
+            j = (i + 1) % k_n
+            ex = bot[j].x() - bot[i].x()
+            ey = bot[j].y() - bot[i].y()
+            # Outward normal for CW polygon in Y-down screen space is (ey, -ex) * sign -> front-facing when ny > 0
+            out_ny = -ex * sign
+            if out_ny <= 1e-3:
+                continue
             is_right = (bot[i].x() + bot[j].x()) * 0.5 > mid_x
             p.setPen(QPen(QColor(15, 23, 42, 140), 1.0))
             p.setBrush(wall_b if is_right else wall_a)
             p.drawPolygon(QPolygonF([bot[i], bot[j], top[j], top[i]]))
-            # Subtle lit windows on facade
-            if wall_h >= 10.0 and not open_inside:
+            # Subtle lit windows on facade (only on walls wide enough after clipping)
+            edge_px = math.hypot(ex, ey)
+            if wall_h >= 10.0 and not open_inside and edge_px >= 28.0 * self.zoom:
                 for frac in (0.30, 0.70):
-                    wx = bot[i].x() + (bot[j].x() - bot[i].x()) * frac
-                    wy = bot[i].y() + (bot[j].y() - bot[i].y()) * frac - wall_h * ft_z * 0.52
+                    wx = bot[i].x() + ex * frac
+                    wy = bot[i].y() + ey * frac - wall_h * ft_z * 0.52
                     p.setBrush(QColor(254, 240, 138, int(195 * vis)))
                     p.setPen(QPen(QColor(30, 20, 12, 180), 0.9))
                     p.drawRect(QRectF(wx - 3.0 * self.zoom, wy - 2.6 * self.zoom, 6.0 * self.zoom, 5.2 * self.zoom))
@@ -551,14 +983,11 @@ class IsoCanvas(QWidget):
             p.setBrush(roof_col)
             p.drawPolygon(QPolygonF(top))
             # Roof height + label tag
-            rc = QPointF(sum(pt.x() for pt in top) * 0.25, sum(pt.y() for pt in top) * 0.25)
+            rc = QPointF(sum(pt.x() for pt in top) / k_n, sum(pt.y() for pt in top) / k_n)
             lbl = b.label or b.kind
             rel_top = top_z - self._base_min_ft
             tag = f"{lbl} ({rel_top:+.0f}ft)" if lbl else f"+{rel_top:.0f}ft"
-            font = QFont()
-            font.setBold(True)
-            font.setPixelSize(10)
-            p.setFont(font)
+            p.setFont(self._font_bld)
             p.setPen(QColor(248, 250, 252, int(225 * vis)))
             p.drawText(QRectF(rc.x() - 60, rc.y() - 9, 120, 18), Qt.AlignCenter, tag)
         p.restore()
@@ -672,11 +1101,15 @@ class IsoCanvas(QWidget):
         p.setPen(QPen(QColor("#facc15") if sel else QColor("#f8fafc"), 2.8 if sel else 2.0))
         p.drawEllipse(disc_c, rad, rad)
 
-        # Initials
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(max(10, int(round(rad * 0.85))))
-        p.setFont(font)
+        # Initials (reuse cached QFont per pixel size)
+        px_sz = max(10, int(round(rad * 0.85)))
+        tfont = self._font_tok_cache.get(px_sz)
+        if tfont is None:
+            tfont = QFont()
+            tfont.setBold(True)
+            tfont.setPixelSize(px_sz)
+            self._font_tok_cache[px_sz] = tfont
+        p.setFont(tfont)
         p.setPen(QColor("#ffffff"))
         p.drawText(QRectF(disc_c.x() - rad, disc_c.y() - rad, rad * 2, rad * 2), Qt.AlignCenter, tok.initials or "?")
 
@@ -690,12 +1123,8 @@ class IsoCanvas(QWidget):
         # Relative combat elevation badge
         rel_ft = tot_ft - self._base_min_ft
         badge = f"+{rel_ft:.0f}ft ✈" if alt_ft >= 1.0 else f"{rel_ft:+.0f}ft"
-        bf = QFont()
-        bf.setBold(True)
-        bf.setPixelSize(10)
-        p.setFont(bf)
-        fm = QFontMetricsF(bf)
-        bw = fm.horizontalAdvance(badge) + 8.0
+        p.setFont(self._font_badge)
+        bw = self._fm_badge.horizontalAdvance(badge) + 8.0
         box = QRectF(disc_c.x() - bw * 0.5, disc_c.y() - rad - 16.0, bw, 14.0)
         p.setPen(QPen(QColor("#f59e0b") if alt_ft >= 1.0 else QColor(148, 163, 184, 140), 1.0))
         p.setBrush(QColor(15, 23, 42, 225))
@@ -729,13 +1158,9 @@ class IsoCanvas(QWidget):
             p.drawLine(QPointF(p_corner.x(), p_corner.y() - 6), QPointF(pb.x(), pb.y() - 6))
 
             my = (p_corner.y() + pb.y()) * 0.5 - 6
-            font_z = QFont()
-            font_z.setBold(True)
-            font_z.setPixelSize(11)
-            p.setFont(font_z)
-            fmz = QFontMetricsF(font_z)
+            p.setFont(self._font_ruler_z)
             ztxt = f"{dz_ft:+.0f} ft {'↑' if dz_ft > 0 else '↓'}"
-            zw = fmz.horizontalAdvance(ztxt) + 10.0
+            zw = self._fm_ruler_z.horizontalAdvance(ztxt) + 10.0
             zbox = QRectF(p_corner.x() + 6.0, my - 9.0, zw, 18.0)
             p.setBrush(QColor(15, 23, 42, 235))
             p.setPen(QPen(QColor("#fbbf24"), 1.2))
@@ -752,12 +1177,8 @@ class IsoCanvas(QWidget):
 
         mid = QPointF((pa.x() + pb.x()) * 0.5, (pa.y() + pb.y()) * 0.5 - 16.0)
         lbl = f"3D: {d3_ft:.0f} ft  (XY {xy_ft:.0f})"
-        font = QFont()
-        font.setBold(True)
-        font.setPixelSize(12)
-        p.setFont(font)
-        fm = QFontMetricsF(font)
-        lw = fm.horizontalAdvance(lbl) + 14.0
+        p.setFont(self._font_ruler)
+        lw = self._fm_ruler.horizontalAdvance(lbl) + 14.0
         box = QRectF(mid.x() - lw * 0.5, mid.y() - 10.0, lw, 20.0)
         p.setBrush(QColor(15, 23, 42, 240))
         p.setPen(QPen(QColor("#38bdf8"), 1.5))
@@ -770,12 +1191,25 @@ class IsoCanvas(QWidget):
         if not self._verts:
             self.rebuild_terrain()
         m = self._metrics()
-        self._ensure_terrain_cache(m)
+        if not (self._is_zooming and self._terrain_pm is not None and self._terrain_tw > 1e-4):
+            self._ensure_terrain_cache(m)
 
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
+        p.fillRect(self.rect(), QColor("#0a1020" if Vision.night else "#0c111c"))
         if self._terrain_pm is not None:
-            p.drawPixmap(0, 0, self._terrain_pm)
+            _, _, tw, _, _, ox, oy = m
+            if self._is_zooming and self._terrain_tw > 1e-4 and abs(tw - self._terrain_tw) > 1e-3:
+                sc = tw / self._terrain_tw
+                dst = QRectF(
+                    ox + self._terrain_bx0 * sc,
+                    oy + self._terrain_by0 * sc,
+                    self._terrain_pm.width() * sc,
+                    self._terrain_pm.height() * sc,
+                )
+                p.drawPixmap(dst, self._terrain_pm, QRectF(0.0, 0.0, self._terrain_pm.width(), self._terrain_pm.height()))
+            else:
+                p.drawPixmap(int(round(ox + self._terrain_bx0)), int(round(oy + self._terrain_by0)), self._terrain_pm)
+        p.setRenderHint(QPainter.Antialiasing, True)
 
         # Hover highlight quad
         if not self.is_player and self.hover_tile is not None:
@@ -792,64 +1226,131 @@ class IsoCanvas(QWidget):
                 p.setBrush(QColor(250, 204, 21, 38))
                 p.drawPolygon(quad)
 
-        # Depth-sort live buildings, walls, fences, props, and tokens inside the encounter arena!
+        # Dynamic foreground pass: only draw live tokens + any 0-2 static occluders directly in front of a token!
         n = self.grid_n
-        arena_rect_u = QRectF(
-            self.origin_gx * 5.0 * UNITS_PER_FT,
-            self.origin_gy * 5.0 * UNITS_PER_FT,
-            n * 5.0 * UNITS_PER_FT,
-            n * 5.0 * UNITS_PER_FT,
-        )
         flr = Floors.active
-        drawables = []
-        if self.scene is not None:
-            for it in self.scene.items(arena_rect_u):
-                if (getattr(it, "floor", "1F") or "1F") != flr:
-                    continue
-                if isinstance(it, BuildingItem):
-                    c_u = it.sceneBoundingRect().center()
-                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
-                    rx, ry = self._rot_pt(gx, gy)
-                    drawables.append((rx + ry - 0.15, lambda b=it: self._draw_building(p, b, m)))
-                elif isinstance(it, (DoorWallItem, FenceItem)):
-                    c_u = it.sceneBoundingRect().center()
-                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
-                    rx, ry = self._rot_pt(gx, gy)
-                    drawables.append((rx + ry + 0.05, lambda w=it: self._draw_wall_or_fence(p, w, m)))
-                elif isinstance(it, PropItem):
-                    c_u = it.sceneBoundingRect().center()
-                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
-                    if -0.2 <= gx <= n + 0.2 and -0.2 <= gy <= n + 0.2:
-                        rx, ry = self._rot_pt(gx, gy)
-                        drawables.append((rx + ry + 0.1, lambda pr=it: self._draw_prop(p, pr, m)))
-                elif isinstance(it, TokenItem):
-                    c_u = it.center()
-                    gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
-                    if -0.5 <= gx <= n + 0.5 and -0.5 <= gy <= n + 0.5:
-                        rx, ry = self._rot_pt(gx, gy)
-                        drawables.append((rx + ry + 0.75, lambda tk=it: self._draw_token(p, tk, m)))
+        tok_sig = (len(self.scene.items()) if self.scene is not None else 0, flr, self.origin_gx, self.origin_gy, n)
+        if self._arena_tokens_sig != tok_sig:
+            self._arena_tokens_sig = tok_sig
+            toks = []
+            if self.scene is not None:
+                for it in self.scene.items():
+                    if isinstance(it, TokenItem) and (getattr(it, "floor", "1F") or "1F") == flr:
+                        toks.append(it)
+            self._arena_tokens = toks
 
-        drawables.sort(key=lambda pair: pair[0])
-        for _, fn in drawables:
-            fn()
+        _, _, tw_cur, _, _, ox, oy = m
+        zoom_ratio = (tw_cur / self._terrain_tw) if (self._is_zooming and self._terrain_tw > 1e-4) else 1.0
+
+        vis_tokens = []
+        tok_boxes = []
+        for tk in self._arena_tokens:
+            if tk.scene() is not self.scene:
+                continue
+            c_u = tk.center()
+            gx, gy = self._scene_to_local_grid(c_u.x(), c_u.y())
+            if -0.5 <= gx <= n + 0.5 and -0.5 <= gy <= n + 0.5:
+                rx, ry = self._rot_pt(gx, gy)
+                depth = rx + ry + 0.75
+                vis_tokens.append((depth, tk))
+                ix = max(0, min(n - 1, int(math.floor(gx))))
+                iy = max(0, min(n - 1, int(math.floor(gy))))
+                tot_ft = self._surface_ft_tile(ix, iy) + float(getattr(tk, "altitude_ft", 0.0) or 0.0)
+                tpt = self._proj(gx, gy, tot_ft, m)
+                rad = max(9.0, 10.5 * self.zoom * (0.85 + 0.25 * min(3, tk.size)))
+                tx0 = tpt.x() - rad - 18.0
+                ty0 = tpt.y() - rad * 2.0 - 20.0
+                tx1 = tpt.x() + rad + 18.0
+                ty1 = tpt.y() + 8.0
+                tok_boxes.append((depth, tx0, ty0, tx1, ty1))
+
+        vis_tokens.sort(key=lambda pair: pair[0])
+        for _, tk in vis_tokens:
+            self._draw_token(p, tk, m)
+
+        # Overdraw ONLY static buildings/walls/props that sit in front of a token and overlap its screen bbox (exact 2.5D occlusion!)
+        if tok_boxes and self._static_occluders and not self._is_zooming:
+            for o_depth, o_kind, o_it, rx0, ry0, rx1, ry1 in self._static_occluders:
+                ox0 = ox + rx0 * zoom_ratio
+                oy0 = oy + ry0 * zoom_ratio
+                ox1 = ox + rx1 * zoom_ratio
+                oy1 = oy + ry1 * zoom_ratio
+                overlaps_behind = False
+                for t_depth, tx0, ty0, tx1, ty1 in tok_boxes:
+                    if o_depth > t_depth and ox1 >= tx0 and ox0 <= tx1 and oy1 >= ty0 and oy0 <= ty1:
+                        overlaps_behind = True
+                        break
+                if overlaps_behind:
+                    if o_kind == "bld":
+                        self._draw_building(p, o_it, m)
+                    elif o_kind == "wall":
+                        self._draw_wall_or_fence(p, o_it, m)
+                    else:
+                        self._draw_prop(p, o_it, m)
 
         self._draw_ruler(p, m)
         p.end()
 
     # ---- Picking & interaction
+    def _inv_rot_pt(self, rx: float, ry: float):
+        n = float(self.grid_n)
+        if self.rot == 0:
+            return rx, ry
+        if self.rot == 1:
+            return ry, n - rx
+        if self.rot == 2:
+            return n - rx, n - ry
+        return n - ry, rx
+
     def _pick_tile(self, pos: QPointF):
         if not self._verts:
             return None
         m = self._metrics()
-        _, _, tw, th, _, _, _ = m
+        _, _, tw, th, ft_z, ox, oy = m
         mx, my = pos.x(), pos.y()
+        n = self.grid_n
+        inv_rx = max(6.0, tw * 0.55)
+        inv_ry = max(4.0, th * 0.65)
+
+        # Analytic inverse-isometric seed + small local search window (25-80 tiles instead of 1,024 + zero scene.items!)
+        a = (mx - ox) / max(1e-6, tw * 0.5)
+        b = (my - oy + self._avg_rel_ft * ft_z) / max(1e-6, th * 0.5)
+        rx_est = 0.5 * (a + b)
+        ry_est = 0.5 * (b - a)
+        gx_est, gy_est = self._inv_rot_pt(rx_est, ry_est)
+        rad = max(5, int(math.ceil((self._max_rel_ft * ft_z) / max(4.0, th))) + 2)
+        i0 = max(0, int(math.floor(gx_est)) - rad)
+        i1 = min(n - 1, int(math.ceil(gx_est)) + rad)
+        j0 = max(0, int(math.floor(gy_est)) - rad)
+        j1 = min(n - 1, int(math.ceil(gy_est)) + rad)
+
+        surf_z = self._surf_z
+        base_min = self._base_min_ft
+        half_tw = tw * 0.5
+        half_th = th * 0.5
+        rot = self.rot
+        nf = float(n)
+
         best = None
         best_d = 1e9
-        for j in range(self.grid_n):
-            for i in range(self.grid_n):
-                pt = self._proj(i + 0.5, j + 0.5, self._surface_ft_tile(i, j), m)
-                dx = (mx - pt.x()) / max(6.0, tw * 0.55)
-                dy = (my - pt.y()) / max(4.0, th * 0.65)
+        for j in range(j0, j1 + 1):
+            srow = surf_z[j] if surf_z else None
+            gy_c = j + 0.5
+            for i in range(i0, i1 + 1):
+                gx_c = i + 0.5
+                if rot == 0:
+                    rx, ry = gx_c, gy_c
+                elif rot == 1:
+                    rx, ry = nf - gy_c, gx_c
+                elif rot == 2:
+                    rx, ry = nf - gx_c, nf - gy_c
+                else:
+                    rx, ry = gy_c, nf - gx_c
+                z_ft = srow[i] if srow is not None else self._ground_ft_local(gx_c, gy_c)
+                px = ox + (rx - ry) * half_tw
+                py = oy + (rx + ry) * half_th - (z_ft - base_min) * ft_z
+                dx = (mx - px) / inv_rx
+                dy = (my - py) / inv_ry
                 d = dx * dx + dy * dy
                 if d < 1.15 and d < best_d:
                     best_d = d
@@ -876,9 +1377,11 @@ class IsoCanvas(QWidget):
         if dy == 0:
             return
         self.zoom = max(0.65, min(2.2, self.zoom * (1.12 if dy > 0 else 1.0 / 1.12)))
-        self._terrain_key = None
+        # Scale cached terrain QPixmap smoothly during wheel scroll; sharpen to crisp 1:1 once scrolling settles!
+        self._is_zooming = True
+        self._zoom_settle_timer.start()
         self.update()
-        self.stateSynced.emit()
+        self._schedule_sync()
         e.accept()
 
     def keyPressEvent(self, e):
@@ -973,17 +1476,20 @@ class IsoCanvas(QWidget):
             self._pan_start = pos
             self.pan_x += d.x()
             self.pan_y += d.y()
-            self._terrain_key = None
+            # Pan-independent terrain cache: pure O(1) pixmap blit, NEVER wipe _terrain_key here!
             self.update()
-            self.stateSynced.emit()
+            self._schedule_sync()
             return
         hit = self._pick_tile(pos)
+        changed = (hit != self.hover_tile)
         self.hover_tile = hit
         if self._dragging_ruler and hit is not None:
             gx, gy = hit
             self.ruler_b = (gx, gy, self._tile_total_elev_ft(gx, gy))
-            self.stateSynced.emit()
-        self.update()
+            self._schedule_sync()
+            self.update()
+        elif changed:
+            self.update()
 
     def mouseReleaseEvent(self, e):
         if self.is_player:

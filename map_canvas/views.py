@@ -178,9 +178,17 @@ class MapView(QGraphicsView):
         self.refresh_level()
 
     def show_status(self, sp):
-        elev_ft = surface_elevation_ft(self.scene(), sp.x(), sp.y(), Atlas.current)
+        fx_i = int(round(sp.x() / UNITS_PER_FT))
+        fy_i = int(round(sp.y() / UNITS_PER_FT))
+        elev_key = (fx_i, fy_i, Elevation.version, id(Atlas.current), Floors.active)
+        cached_elev = getattr(self, "_last_status_elev", None)
+        if cached_elev is not None and cached_elev[0] == elev_key:
+            elev_ft = cached_elev[1]
+        else:
+            elev_ft = surface_elevation_ft(self.scene(), sp.x(), sp.y(), Atlas.current)
+            self._last_status_elev = (elev_key, elev_ft)
         self.main.coord_pill.setText(
-            f"X: {sp.x() / UNITS_PER_FT:,.0f} ft   Y: {sp.y() / UNITS_PER_FT:,.0f} ft   Elev: {elev_ft:+.0f} ft"
+            f"X: {fx_i:,d} ft   Y: {fy_i:,d} ft   Elev: {elev_ft:+.0f} ft"
         )
         self.main.scale_pill.setText(f"1 sq = {fmt_len(Snap.step)}")
         cur, t = self._cur, self.tool

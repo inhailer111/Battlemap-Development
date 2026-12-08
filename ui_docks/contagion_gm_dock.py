@@ -1,3 +1,4 @@
+import html as _html
 import random
 from PySide6.QtCore import Qt, QPointF
 from PySide6.QtWidgets import (
@@ -131,6 +132,9 @@ class GMOutputWindow(QMainWindow):
 
     def append_html(self, html: str):
         self.output_view.append(html)
+        sb = self.output_view.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     def sync_notes(self, text: str):
         if self.notes_edit.toPlainText() != text:
@@ -459,6 +463,37 @@ class ContagionGMDock(QDockWidget):
 
     def _enemies_by_name(self) -> dict:
         return {e["name"]: e for e in self._contagion_data().get("enemies", []) if "name" in e}
+
+    def log_player_roll(self, roller: str, entry_html: str, source: str = ""):
+        """Post a prominent player dice roll announcement in GM Output without re-broadcasting."""
+        safe_roller = _html.escape(str(roller or "Player").strip() or "Player")
+        src_clean = str(source or "").strip()
+        src_badge = (
+            f" <span style='color:#94a3b8; font-size:10px;'>({_html.escape(src_clean)})</span>"
+            if src_clean else ""
+        )
+        card_html = (
+            "<table width='100%' cellspacing='0' cellpadding='4' "
+            "style='background-color:#132238; margin-top:4px; margin-bottom:4px;'>"
+            "<tr>"
+            "<td width='4' bgcolor='#38bdf8'></td>"
+            "<td style='padding-left:6px;'>"
+            f"<span style='color:#38bdf8; font-weight:bold;'>PLAYER ROLL &mdash; {safe_roller}</span>"
+            f"{src_badge}<br>"
+            f"{entry_html}"
+            "</td>"
+            "</tr>"
+            "</table>"
+        )
+        self.output_history.append(card_html)
+        if len(self.output_history) > 150:
+            self.output_history = self.output_history[-150:]
+        self.gm_log.append(card_html)
+        sb = self.gm_log.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+        if self.output_window is not None:
+            self.output_window.append_html(card_html)
 
     def _emit_result(self, html: str, status: str, show_dialog: bool = False, dialog_title: str = "GM Result"):
         self.output_history.append(html)

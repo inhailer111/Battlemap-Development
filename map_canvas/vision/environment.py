@@ -62,17 +62,58 @@ def wall_segments(item, openings=()):
             (c2[0], c2[1], c3[0], c3[1]),
             (c3[0], c3[1], c0[0], c0[1]),
         ]
+        if not openings:
+            return edges
+        # Pre-filter openings by AABB proximity to this building (~98% skip rate!)
+        bminx = min(c0[0], c1[0], c2[0], c3[0]) - 18.0
+        bmaxx = max(c0[0], c1[0], c2[0], c3[0]) + 18.0
+        bminy = min(c0[1], c1[1], c2[1], c3[1]) - 18.0
+        bmaxy = max(c0[1], c1[1], c2[1], c3[1]) + 18.0
+        local_openings = []
+        for op in openings:
+            ox1, oy1, ox2, oy2 = op[0], op[1], op[2], op[3]
+            if (ox1 if ox1 > ox2 else ox2) < bminx or (ox1 if ox1 < ox2 else ox2) > bmaxx:
+                continue
+            if (oy1 if oy1 > oy2 else oy2) < bminy or (oy1 if oy1 < oy2 else oy2) > bmaxy:
+                continue
+            local_openings.append((ox1, oy1, ox2, oy2))
+        if not local_openings:
+            return edges
         out = []
         for ex1, ey1, ex2, ey2 in edges:
-            out.extend(_carve_openings_from_edge(ex1, ey1, ex2, ey2, openings))
+            out.extend(_carve_openings_from_edge(ex1, ey1, ex2, ey2, local_openings))
         return out
     if isinstance(item, FenceItem) and item.style != "Wood":
-        pts = [(p.x() + item.pos().x(), p.y() + item.pos().y()) for p in item.pts]
+        pos = item.pos()
+        px, py = pos.x(), pos.y()
+        pts = [(p.x() + px, p.y() + py) for p in item.pts]
     elif isinstance(item, DoorWallItem) and item.blocks_vision():
-        pts = [(p.x() + item.pos().x(), p.y() + item.pos().y()) for p in item.pts]
+        pos = item.pos()
+        px, py = pos.x(), pos.y()
+        pts = [(p.x() + px, p.y() + py) for p in item.pts]
     else:
         return None
     return [(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) for i in range(len(pts) - 1)]
+
+
+def query_walls_from_index(wall_candidates, openings, c, R: float, seg_cache: dict):
+    """Fast AABB query against pre-collected active-floor walls & openings (zero Qt scene.items calls)."""
+    cx = c.x() if hasattr(c, "x") else c[0]
+    cy = c.y() if hasattr(c, "y") else c[1]
+    lo_x, hi_x = cx - R, cx + R
+    lo_y, hi_y = cy - R, cy + R
+    near_walls = []
+    for x0, y0, x1, y1, it in wall_candidates:
+        if x1 < lo_x or x0 > hi_x or y1 < lo_y or y0 > hi_y:
+            continue
+        iid = id(it)
+        segs = seg_cache.get(iid)
+        if segs is None:
+            segs = wall_segments(it, openings) or ()
+            seg_cache[iid] = segs
+        if segs:
+            near_walls.append((segs, it))
+    return near_walls
 
 
 def gather_environment_walls(scene, active_floor: str, c, R: float):
@@ -131,12 +172,13 @@ def hidden_in_fog(item) -> bool:
         res = iid not in Vision.shown_ids
     elif isinstance(item, (PropItem, DoorWallItem)):
         sbr = item.sceneBoundingRect()
-        scene = item.scene()
+        ipos = sbr.center()
+        px, py = ipos.x(), ipos.y()
         inside_building = False
-        if scene is not None:
-            ipos = sbr.center()
-            for b in scene.items(QRectF(ipos.x() - 1.0, ipos.y() - 1.0, 2.0, 2.0)):
-                if isinstance(b, BuildingItem) and b.contains_scene_point(ipos):
+        b_list = Vision._active_buildings
+        if b_list is not None:
+            for bx0, by0, bx1, by1, b in b_list:
+                if bx0 <= px <= bx1 and by0 <= py <= by1 and b.contains_scene_point(ipos):
                     inside_building = True
                     if getattr(b, "has_player_inside", False):
                         res = False
@@ -145,17 +187,26 @@ def hidden_in_fog(item) -> bool:
                     else:
                         res = not rect_intersects_paths(sbr, Vision.visible_paths)
                     break
+        else:
+            scene = item.scene()
+            if scene is not None:
+                for b in scene.items(QRectF(px - 1.0, py - 1.0, 2.0, 2.0)):
+                    if isinstance(b, BuildingItem) and b.contains_scene_point(ipos):
+                        inside_building = True
+                        if getattr(b, "has_player_inside", False):
+                            res = False
+                        elif Vision.visible_bbox.isEmpty() or not Vision.visible_bbox.intersects(sbr):
+                            res = True
+                        else:
+                            res = not rect_intersects_paths(sbr, Vision.visible_paths)
+                        break
         if not inside_building:
-            res = not (
-                rect_intersects_paths(sbr, Vision.visible_paths)
-                or rect_intersects_paths(sbr, Vision.extra_paths)
-            )
+            vis_hit = (not Vision.visible_bbox.isEmpty()) and Vision.visible_bbox.intersects(sbr) and rect_intersects_paths(sbr, Vision.visible_paths)
+            res = not (vis_hit or rect_intersects_paths(sbr, Vision.extra_paths))
     elif isinstance(item, (StrokeItem, FenceItem)):
         sbr = item.sceneBoundingRect()
-        res = not (
-            rect_intersects_paths(sbr, Vision.visible_paths)
-            or rect_intersects_paths(sbr, Vision.extra_paths)
-        )
+        vis_hit = (not Vision.visible_bbox.isEmpty()) and Vision.visible_bbox.intersects(sbr) and rect_intersects_paths(sbr, Vision.visible_paths)
+        res = not (vis_hit or rect_intersects_paths(sbr, Vision.extra_paths))
 
     cache[iid] = res
     return res

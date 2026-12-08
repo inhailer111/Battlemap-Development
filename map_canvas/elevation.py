@@ -7,7 +7,7 @@ Layer 3: Sparse GM sculpt overrides (Smooth Hill, Cliff Plateau, Walkable Ramp) 
 Layer 4: Fast cached 2D topographic contour lines & cartographic cliff hachures.
 """
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QLineF, QPointF, QRectF
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from core.config import UNITS_PER_FT, Floors
 from core.math_utils import measure_distance_ft
@@ -146,6 +146,17 @@ def _smooth_terrace(h: float, step: float, sharpness: float) -> float:
     return (base + sf) * step
 
 
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if edge1 <= edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = (x - edge0) / (edge1 - edge0)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
 def _override_at_ft(x_ft: float, y_ft: float) -> float:
     ov = Elevation.overrides
     if not ov:
@@ -165,77 +176,340 @@ def _override_at_ft(x_ft: float, y_ft: float) -> float:
     return (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
 
 
-def base_terrain_ft(x_ft: float, y_ft: float, world=None) -> float:
-    """Evaluate continuous deterministic ground elevation in feet at world coordinate (x_ft, y_ft)."""
-    ov = _override_at_ft(x_ft, y_ft)
-    if world is None:
-        return ov
+_SETTLEMENT_CACHE = {"wid": None, "data": ()}
 
+
+def _world_settlements(world):
+    if world is None:
+        return ()
+    wid = id(world)
+    if _SETTLEMENT_CACHE["wid"] == wid:
+        return _SETTLEMENT_CACHE["data"]
+    out = []
+    if hasattr(world, "all_settlements") and callable(world.all_settlements):
+        for s in world.all_settlements():
+            r = max(60.0, float(getattr(s, "radius", 180.0) or 180.0))
+            out.append((float(s.x), float(s.y), r * 1.18, r * 1.62))
+    data = tuple(out)
+    _SETTLEMENT_CACHE["wid"] = wid
+    _SETTLEMENT_CACHE["data"] = data
+    return data
+
+
+def settlement_flatten_factor(x_ft: float, y_ft: float, world=None, settlements=None) -> float:
+    """Return [0..1] flattening blend inside/around settlements (1.0 = smooth town hills, 0.0 = wilderness)."""
+    s_list = _world_settlements(world) if settlements is None else settlements
+    if not s_list:
+        return 0.0
+    best = 0.0
+    for sx, sy, r_in, r_out in s_list:
+        dx = x_ft - sx
+        if dx > r_out or dx < -r_out:
+            continue
+        dy = y_ft - sy
+        if dy > r_out or dy < -r_out:
+            continue
+        d2 = dx * dx + dy * dy
+        if d2 <= r_in * r_in:
+            return 1.0
+        if d2 < r_out * r_out:
+            f = 1.0 - _smoothstep(r_in, r_out, math.sqrt(d2))
+            if f > best:
+                best = f
+    return best
+
+
+def _smooth_grade_ft(x_ft: float, y_ft: float, world=None) -> float:
+    """Gentle, cliff-free rolling hillside elevation for towns, building pads, and road centerlines."""
+    if world is None:
+        return 0.0
     seed = int(getattr(world, "seed", 42))
     has_elev = hasattr(world, "elevation") and callable(world.elevation)
     e = float(world.elevation(x_ft, y_ft)) if has_elev else 0.0
-
-    # Deep water / shoreline carving
     if e < -0.42:
-        depth = max(-20.0, (e + 0.42) * 30.0)
-        return depth + ov
-
-    # Macro altitude base (so mountains sit genuinely higher than valleys in world coordinates)
+        return max(-20.0, (e + 0.42) * 30.0)
     macro_ft = max(0.0, (e + 0.42) * 180.0)
+    # Long-wavelength gentle rolling hills (±6 ft over ~240 ft — walkable slopes, zero jagged cliffs!)
+    gentle_hill = (_fbm(x_ft / 240.0, y_ft / 240.0, seed + 19, octaves=2) - 0.5) * 12.0
+    return macro_ft + gentle_hill
 
-    # Local tactical hills & crags (wavelength ~85 ft)
+
+def _carve_world_rivers(x_ft: float, y_ft: float, h: float, rivers) -> float:
+    if not rivers:
+        return h
+    for rv in rivers:
+        bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
+        if bbox is not None:
+            if x_ft < bbox[0] - 80.0 or x_ft > bbox[2] + 80.0 or y_ft < bbox[1] - 80.0 or y_ft > bbox[3] + 80.0:
+                continue
+        pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
+        r_w = float((rv.get("width", 18.0) if isinstance(rv, dict) else getattr(rv, "width", 18.0)) or 18.0)
+        if not pts or len(pts) < 2:
+            continue
+        min_d2 = 1e18
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            dx, dy = x2 - x1, y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-6:
+                d2 = (x_ft - x1) ** 2 + (y_ft - y1) ** 2
+            else:
+                u = max(0.0, min(1.0, ((x_ft - x1) * dx + (y_ft - y1) * dy) / l2))
+                px, py = x1 + u * dx, y1 + u * dy
+                d2 = (x_ft - px) ** 2 + (y_ft - py) ** 2
+            if d2 < min_d2:
+                min_d2 = d2
+        bank_r = r_w * 1.35 + 12.0
+        if min_d2 < bank_r * bank_r:
+            d = math.sqrt(min_d2)
+            carve = max(0.0, 1.0 - d / bank_r)
+            return h - (carve * carve) * 10.0
+    return h
+
+
+def _wilderness_raw_ft(x_ft: float, y_ft: float, world, rivers=None) -> float:
+    """Dramatic wilderness heightfield (plains, terraced foothills, craggy 25-75 ft mountain cliffs)."""
+    seed = int(getattr(world, "seed", 42))
+    has_elev = hasattr(world, "elevation") and callable(world.elevation)
+    e = float(world.elevation(x_ft, y_ft)) if has_elev else 0.0
+    if e < -0.42:
+        return max(-20.0, (e + 0.42) * 30.0)
+
+    macro_ft = max(0.0, (e + 0.42) * 180.0)
     local_n = (_fbm(x_ft / 95.0, y_ft / 95.0, seed + 19, octaves=3) - 0.5) * 2.0
     detail_n = (_vnoise(x_ft / 34.0, y_ft / 34.0, seed + 223) - 0.5) * 2.0
 
     if e < 0.14:
-        # Plains & valleys: gentle ±6-10 ft rolling terrain
         h = macro_ft + local_n * 7.5 + detail_n * 1.8
     elif e < 0.34:
-        # Foothills & river bluffs: rolling hills + terraced 15-25 ft cliff ledges
         t = (e - 0.14) / 0.20
         raw = macro_ft + local_n * (12.0 + 10.0 * t) + detail_n * 2.5
         h = _smooth_terrace(raw, 15.0, 0.38 + 0.28 * t)
     else:
-        # Mountains & alpine ridges: ridged multifractal crags + dramatic 25-75+ ft sheer cliff shelves
         t = min(1.0, (e - 0.34) / 0.45)
         ridge = _ridged(x_ft / 110.0, y_ft / 110.0, seed + 71, octaves=3)
         raw = macro_ft + (ridge - 0.35) * (42.0 + 38.0 * t) + local_n * 14.0 + detail_n * 3.2
         h = _smooth_terrace(raw, 20.0, 0.58 + 0.25 * t)
 
-    # Carve river channels if world defines rivers nearby
-    rivers = getattr(world, "rivers", None)
-    if rivers:
-        for rv in rivers:
-            bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
-            if bbox is not None:
-                if x_ft < bbox[0] - 80.0 or x_ft > bbox[2] + 80.0 or y_ft < bbox[1] - 80.0 or y_ft > bbox[3] + 80.0:
-                    continue
-            pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
-            r_w = float((rv.get("width", 18.0) if isinstance(rv, dict) else getattr(rv, "width", 18.0)) or 18.0)
-            if not pts or len(pts) < 2:
+    rv_list = getattr(world, "rivers", None) if rivers is None else rivers
+    return _carve_world_rivers(x_ft, y_ft, h, rv_list)
+
+
+def collect_grading_context(scene, x0_ft: float, y0_ft: float, x1_ft: float, y1_ft: float, world=None, active_floor=None) -> dict:
+    """Collect settlements, roads, buildings, and rivers in a region once for fast content-aware height sampling."""
+    pad_ft = 90.0
+    qx0, qy0, qx1, qy1 = x0_ft - pad_ft, y0_ft - pad_ft, x1_ft + pad_ft, y1_ft + pad_ft
+
+    # 1. Procedural settlements overlapping query region
+    settlements = []
+    for sx, sy, r_in, r_out in _world_settlements(world):
+        if sx + r_out >= qx0 and sx - r_out <= qx1 and sy + r_out >= qy0 and sy - r_out <= qy1:
+            settlements.append((sx, sy, r_in, r_out))
+
+    # 2. World rivers overlapping query region
+    rivers = []
+    for rv in (getattr(world, "rivers", None) or ()):
+        bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
+        if bbox is not None and (bbox[2] + 80.0 < qx0 or bbox[0] - 80.0 > qx1 or bbox[3] + 80.0 < qy0 or bbox[1] - 80.0 > qy1):
+            continue
+        rivers.append(rv)
+
+    # 3. Road segments from both world highways and active-floor scene RoadItems
+    road_segs = []
+    if world is not None and hasattr(world, "roads_in_rect"):
+        try:
+            for rd in world.roads_in_rect(qx0, qy0, qx1, qy1):
+                pts = rd.get("pts", [])
+                hw = max(6.0, float(rd.get("width", 20.0) or 20.0) * 0.5)
+                sh = hw + 22.0
+                for i in range(len(pts) - 1):
+                    ax, ay = float(pts[i][0]), float(pts[i][1])
+                    bx, by = float(pts[i + 1][0]), float(pts[i + 1][1])
+                    minx = (ax if ax < bx else bx) - sh
+                    maxx = (bx if ax < bx else ax) + sh
+                    miny = (ay if ay < by else by) - sh
+                    maxy = (by if ay < by else ay) + sh
+                    if maxx < qx0 or minx > qx1 or maxy < qy0 or miny > qy1:
+                        continue
+                    dx, dy = bx - ax, by - ay
+                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy))
+        except Exception:
+            pass
+
+    buildings = []
+    if scene is not None:
+        from map_canvas.canvas_items import BuildingItem, RoadItem
+        flr = active_floor or Floors.active
+        upf = UNITS_PER_FT
+        qrect_u = QRectF(qx0 * upf, qy0 * upf, (qx1 - qx0) * upf, (qy1 - qy0) * upf)
+        for it in scene.items(qrect_u):
+            if (getattr(it, "floor", "1F") or "1F") != flr:
                 continue
-            min_d2 = 1e18
-            for i in range(len(pts) - 1):
-                x1, y1 = pts[i]
-                x2, y2 = pts[i + 1]
-                dx, dy = x2 - x1, y2 - y1
-                l2 = dx * dx + dy * dy
-                if l2 < 1e-6:
-                    d2 = (x_ft - x1) ** 2 + (y_ft - y1) ** 2
-                else:
-                    u = max(0.0, min(1.0, ((x_ft - x1) * dx + (y_ft - y1) * dy) / l2))
-                    px, py = x1 + u * dx, y1 + u * dy
-                    d2 = (x_ft - px) ** 2 + (y_ft - py) ** 2
-                if d2 < min_d2:
-                    min_d2 = d2
-            bank_r = r_w * 1.35 + 12.0
-            if min_d2 < bank_r * bank_r:
-                d = math.sqrt(min_d2)
-                carve = max(0.0, 1.0 - d / bank_r)
-                h -= (carve * carve) * 10.0
+            if isinstance(it, RoadItem):
+                pos = it.pos()
+                px, py = pos.x(), pos.y()
+                hw = max(6.0, float(getattr(it, "width", 20.0) or 20.0) * 0.5)
+                sh = hw + 22.0
+                pts = it.pts
+                for i in range(len(pts) - 1):
+                    ax = (pts[i].x() + px) / upf
+                    ay = (pts[i].y() + py) / upf
+                    bx = (pts[i + 1].x() + px) / upf
+                    by = (pts[i + 1].y() + py) / upf
+                    minx = (ax if ax < bx else bx) - sh
+                    maxx = (bx if ax < bx else ax) + sh
+                    miny = (ay if ay < by else by) - sh
+                    maxy = (by if ay < by else ay) + sh
+                    if maxx < qx0 or minx > qx1 or maxy < qy0 or miny > qy1:
+                        continue
+                    dx, dy = bx - ax, by - ay
+                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy))
+            elif isinstance(it, BuildingItem):
+                sbr = it.sceneBoundingRect()
+                bminx = sbr.left() / upf
+                bminy = sbr.top() / upf
+                bmaxx = sbr.right() / upf
+                bmaxy = sbr.bottom() / upf
+                bcx = (bminx + bmaxx) * 0.5
+                bcy = (bminy + bmaxy) * 0.5
+                pad_h = _smooth_grade_ft(bcx, bcy, world)
+                buildings.append((bminx, bminy, bmaxx, bmaxy, pad_h, it))
+
+    return {
+        "settlements": settlements,
+        "rivers": rivers,
+        "road_segs": road_segs,
+        "buildings": buildings,
+        "sig": (len(settlements), len(road_segs), len(buildings), active_floor or Floors.active),
+    }
+
+
+def eval_content_aware_ft(x_ft: float, y_ft: float, world=None, ctx: dict = None) -> float:
+    """Evaluate content-aware terrain elevation: smooth hills in towns, flat cross-section roads, graded building pads."""
+    ov = _override_at_ft(x_ft, y_ft)
+    if world is None:
+        return ov
+
+    settlements = ctx["settlements"] if ctx is not None else None
+    rivers = ctx["rivers"] if ctx is not None else None
+    road_segs = ctx["road_segs"] if ctx is not None else ()
+    buildings = ctx["buildings"] if ctx is not None else ()
+
+    # 1. Town, building-cluster & road-corridor flattening factor (eliminates harsh cliffs inside towns, keeps gentle hills!)
+    t_flat = settlement_flatten_factor(x_ft, y_ft, world, settlements=settlements)
+    if t_flat < 1.0 and buildings:
+        for bminx, bminy, bmaxx, bmaxy, _pad_h, _b in buildings:
+            if x_ft < bminx - 110.0 or x_ft > bmaxx + 110.0 or y_ft < bminy - 110.0 or y_ft > bmaxy + 110.0:
+                continue
+            dx = 0.0 if bminx <= x_ft <= bmaxx else (bminx - x_ft if x_ft < bminx else x_ft - bmaxx)
+            dy = 0.0 if bminy <= y_ft <= bmaxy else (bminy - y_ft if y_ft < bminy else y_ft - bmaxy)
+            d = math.hypot(dx, dy)
+            if d <= 45.0:
+                t_flat = 1.0
                 break
+            elif d < 110.0:
+                f = 1.0 - _smoothstep(45.0, 110.0, d)
+                if f > t_flat:
+                    t_flat = f
+    if t_flat < 1.0 and road_segs:
+        for ax, ay, dx, dy, l2, hw, _mnx, _mxx, _mny, _mxy in road_segs:
+            corridor_out = hw + 95.0
+            if x_ft < (ax if dx >= 0 else ax + dx) - corridor_out or x_ft > (ax + dx if dx >= 0 else ax) + corridor_out:
+                continue
+            if y_ft < (ay if dy >= 0 else ay + dy) - corridor_out or y_ft > (ay + dy if dy >= 0 else ay) + corridor_out:
+                continue
+            if l2 < 1e-6:
+                d2 = (x_ft - ax) ** 2 + (y_ft - ay) ** 2
+            else:
+                u = ((x_ft - ax) * dx + (y_ft - ay) * dy) / l2
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+                d2 = (x_ft - (ax + u * dx)) ** 2 + (y_ft - (ay + u * dy)) ** 2
+            corridor_in = hw + 38.0
+            if d2 <= corridor_in * corridor_in:
+                t_flat = 1.0
+                break
+            elif d2 < corridor_out * corridor_out:
+                f = 1.0 - _smoothstep(corridor_in, corridor_out, math.sqrt(d2))
+                if f > t_flat:
+                    t_flat = f
+
+    h_smooth = _smooth_grade_ft(x_ft, y_ft, world)
+    if t_flat >= 0.999:
+        h = _carve_world_rivers(x_ft, y_ft, h_smooth, getattr(world, "rivers", None) if rivers is None else rivers)
+    elif t_flat <= 0.001:
+        h = _wilderness_raw_ft(x_ft, y_ft, world, rivers=rivers)
+    else:
+        h_wild = _wilderness_raw_ft(x_ft, y_ft, world, rivers=rivers)
+        h_town = _carve_world_rivers(x_ft, y_ft, h_smooth, getattr(world, "rivers", None) if rivers is None else rivers)
+        h = h_wild * (1.0 - t_flat) + h_town * t_flat
+
+    # 2. Grade building pads cleanly flat underneath and gently feathered around each building
+    if buildings:
+        bld_w_sum = 0.0
+        bld_h_sum = 0.0
+        bld_w_max = 0.0
+        for bminx, bminy, bmaxx, bmaxy, pad_h, _b in buildings:
+            if x_ft < bminx - 14.0 or x_ft > bmaxx + 14.0 or y_ft < bminy - 14.0 or y_ft > bmaxy + 14.0:
+                continue
+            dx = 0.0 if bminx <= x_ft <= bmaxx else (bminx - x_ft if x_ft < bminx else x_ft - bmaxx)
+            dy = 0.0 if bminy <= y_ft <= bmaxy else (bminy - y_ft if y_ft < bminy else y_ft - bmaxy)
+            d = math.hypot(dx, dy)
+            if d >= 14.0:
+                continue
+            w = 1.0 if d <= 2.0 else (1.0 - _smoothstep(2.0, 14.0, d))
+            bld_w_sum += w
+            bld_h_sum += w * pad_h
+            if w > bld_w_max:
+                bld_w_max = w
+        if bld_w_sum > 1e-6:
+            h_bld = bld_h_sum / bld_w_sum
+            h = h * (1.0 - bld_w_max) + h_bld * bld_w_max
+
+    # 3. Content-aware road flattening (runs last so road decks stay dead-flat across their entire width!)
+    if road_segs:
+        road_w_sum = 0.0
+        road_h_sum = 0.0
+        road_w_max = 0.0
+        for ax, ay, dx, dy, l2, hw, minx, maxx, miny, maxy in road_segs:
+            if x_ft < minx or x_ft > maxx or y_ft < miny or y_ft > maxy:
+                continue
+            if l2 < 1e-6:
+                cx, cy = ax, ay
+                d2 = (x_ft - ax) ** 2 + (y_ft - ay) ** 2
+            else:
+                u = ((x_ft - ax) * dx + (y_ft - ay) * dy) / l2
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+                cx = ax + u * dx
+                cy = ay + u * dy
+                d2 = (x_ft - cx) ** 2 + (y_ft - cy) ** 2
+            outer = hw + 20.0
+            if d2 >= outer * outer:
+                continue
+            d = math.sqrt(d2)
+            inner = hw + 2.5
+            w = 1.0 if d <= inner else (1.0 - _smoothstep(inner, outer, d))
+            h_c = _smooth_grade_ft(cx, cy, world)
+            road_w_sum += w
+            road_h_sum += w * h_c
+            if w > road_w_max:
+                road_w_max = w
+        if road_w_sum > 1e-6:
+            h_road = road_h_sum / road_w_sum
+            h = h * (1.0 - road_w_max) + h_road * road_w_max
 
     return h + ov
+
+
+def base_terrain_ft(x_ft: float, y_ft: float, world=None) -> float:
+    """Evaluate continuous deterministic ground elevation in feet at world coordinate (x_ft, y_ft)."""
+    return eval_content_aware_ft(x_ft, y_ft, world=world, ctx=None)
 
 
 def building_height_ft(b) -> float:
@@ -248,12 +522,14 @@ def building_height_ft(b) -> float:
 
 
 def surface_elevation_ft(scene, x_u: float, y_u: float, world=None, active_floor=None, include_buildings: bool = True) -> float:
-    """Return effective surface height in feet at scene coordinate (x_u, y_u) including water, roads & buildings."""
+    """Return effective surface height in feet at scene coordinate (x_u, y_u) including content-aware roads, water & buildings."""
     x_ft = x_u / UNITS_PER_FT
     y_ft = y_u / UNITS_PER_FT
-    h = base_terrain_ft(x_ft, y_ft, world)
     if scene is None:
-        return h
+        return base_terrain_ft(x_ft, y_ft, world)
+
+    ctx = collect_grading_context(scene, x_ft, y_ft, x_ft, y_ft, world=world, active_floor=active_floor)
+    h = eval_content_aware_ft(x_ft, y_ft, world=world, ctx=ctx)
 
     from map_canvas.canvas_items import BuildingItem, TerrainItem, RoadItem
     flr = active_floor or Floors.active
@@ -269,7 +545,6 @@ def surface_elevation_ft(scene, x_u: float, y_u: float, world=None, active_floor
         if isinstance(it, BuildingItem) and include_buildings:
             if it.contains_scene_point(pt):
                 if getattr(it, "has_player_inside", False):
-                    # Inside ground/active floor of building -> floor level
                     bld_top = h + FLOOR_ELEVATION_FT.get(flr, 0.0)
                 else:
                     bld_top = h + building_height_ft(it)
@@ -277,8 +552,10 @@ def surface_elevation_ft(scene, x_u: float, y_u: float, world=None, active_floor
             if it.shape().translated(it.pos()).contains(pt):
                 on_road = True
         elif isinstance(it, TerrainItem):
-            if getattr(it, "terrain", "") == "Water" and it.shape().translated(it.pos()).contains(pt):
-                in_water = True
+            if getattr(it, "terrain", "") == "Water":
+                tpath = it.path().translated(it.pos()) if getattr(it, "mode", "brush") == "rect" else it.shape().translated(it.pos())
+                if tpath.contains(pt):
+                    in_water = True
 
     if bld_top is not None:
         return bld_top
@@ -393,12 +670,14 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
         return
 
     step_ft = 10.0 if z < 0.35 else 5.0
-    pad_u = 120.0 / z
+    pad_u = 280.0 / z
+    scene = view.scene() if hasattr(view, "scene") else None
+    scene_cnt = len(scene.items()) if scene is not None else 0
+    cache_sig = (Elevation.version, id(world) if world is not None else 0, Floors.active, scene_cnt)
     cache = getattr(view, "_contour_cache", None)
-    wid = id(world) if world is not None else 0
     if cache is not None:
-        c_ver, c_wid, c_z, c_rect, c_pm = cache
-        if (c_ver == Elevation.version and c_wid == wid
+        c_sig, c_z, c_rect, c_pm = cache
+        if (c_sig == cache_sig
                 and abs(c_z - z) <= 1e-5 * max(1.0, z) and c_rect.contains(vr)):
             p.drawPixmap(c_rect, c_pm, QRectF(0, 0, c_pm.width(), c_pm.height()))
             return
@@ -415,29 +694,26 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
     y1_ft = math.ceil(c_rect.bottom() / UNITS_PER_FT / step_ft) * step_ft
     nx = int(round((x1_ft - x0_ft) / step_ft))
     ny = int(round((y1_ft - y0_ft) / step_ft))
-    if nx <= 0 or ny <= 0 or nx * ny > 18000:
+    if nx <= 0 or ny <= 0 or nx * ny > 24000:
         return
 
-    # Sample height grid
+    # Sample content-aware height grid (smooth town hills, flat cross-section roads, wild mountain cliffs!)
+    ctx = collect_grading_context(scene, x0_ft, y0_ft, x1_ft, y1_ft, world=world)
     grid = []
     for j in range(ny + 1):
         fy = y0_ft + j * step_ft
-        row = [base_terrain_ft(x0_ft + i * step_ft, fy, world) for i in range(nx + 1)]
+        row = [eval_content_aware_ft(x0_ft + i * step_ft, fy, world, ctx=ctx) for i in range(nx + 1)]
         grid.append(row)
 
-    cp = QPainter(pm)
-    cp.setRenderHint(QPainter.Antialiasing, True)
     sx = cw / c_rect.width()
     sy = ch / c_rect.height()
     ox, oy = c_rect.left(), c_rect.top()
+    upf = UNITS_PER_FT
 
-    def to_px(fx, fy):
-        return QPointF((fx * UNITS_PER_FT - ox) * sx, (fy * UNITS_PER_FT - oy) * sy)
-
-    pen_minor = QPen(QColor(226, 232, 240, 38), 1.0)
-    pen_major = QPen(QColor(248, 250, 252, 72), 1.5)
-    pen_cliff = QPen(QColor(15, 23, 42, 165), 2.2)
-    pen_tick = QPen(QColor(15, 23, 42, 130), 1.3)
+    cliff_lines = []
+    tick_lines = []
+    major_lines = []
+    minor_lines = []
 
     interval = 10.0 if step_ft >= 10.0 else 5.0
     for j in range(ny):
@@ -447,8 +723,16 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
         for i in range(nx):
             fx = x0_ft + i * step_ft
             h00, h10, h01, h11 = row0[i], row0[i + 1], row1[i], row1[i + 1]
-            lo = min(h00, h10, h01, h11)
-            hi = max(h00, h10, h01, h11)
+            lo = h00 if h00 < h10 else h10
+            if h01 < lo:
+                lo = h01
+            if h11 < lo:
+                lo = h11
+            hi = h00 if h00 > h10 else h10
+            if h01 > hi:
+                hi = h01
+            if h11 > hi:
+                hi = h11
             span = hi - lo
 
             # Sheer cliff edge detection (Δh >= 10 ft across cell) -> bold dark cliff hachure!
@@ -456,11 +740,11 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
                 mid_h = (lo + hi) * 0.5
                 pts = _marching_cell(fx, fy, step_ft, h00, h10, h11, h01, mid_h)
                 if len(pts) == 2:
-                    a = to_px(pts[0][0], pts[0][1])
-                    b = to_px(pts[1][0], pts[1][1])
-                    cp.setPen(pen_cliff)
-                    cp.drawLine(a, b)
-                    # Downhill hachure tick pointing toward lower elevation
+                    ax = (pts[0][0] * upf - ox) * sx
+                    ay = (pts[0][1] * upf - oy) * sy
+                    bx = (pts[1][0] * upf - ox) * sx
+                    by = (pts[1][1] * upf - oy) * sy
+                    cliff_lines.append(QLineF(ax, ay, bx, by))
                     mx = (pts[0][0] + pts[1][0]) * 0.5
                     my = (pts[0][1] + pts[1][1]) * 0.5
                     gx_slope = (h10 + h11) - (h00 + h01)
@@ -469,24 +753,45 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
                     if glen > 1e-4:
                         tx = mx - (gx_slope / glen) * (step_ft * 0.42)
                         ty = my - (gy_slope / glen) * (step_ft * 0.42)
-                        cp.setPen(pen_tick)
-                        cp.drawLine(to_px(mx, my), to_px(tx, ty))
+                        tick_lines.append(QLineF(
+                            (mx * upf - ox) * sx, (my * upf - oy) * sy,
+                            (tx * upf - ox) * sx, (ty * upf - oy) * sy,
+                        ))
                 continue
 
             if span < 0.25:
                 continue
-            first_lvl = math.ceil(lo / interval) * interval
-            lvl = first_lvl
+            lvl = math.ceil(lo / interval) * interval
             while lvl < hi:
                 pts = _marching_cell(fx, fy, step_ft, h00, h10, h11, h01, lvl)
                 if len(pts) == 2:
-                    is_major = (abs(round(lvl / 15.0) * 15.0 - lvl) < 0.1)
-                    cp.setPen(pen_major if is_major else pen_minor)
-                    cp.drawLine(to_px(pts[0][0], pts[0][1]), to_px(pts[1][0], pts[1][1]))
+                    ln = QLineF(
+                        (pts[0][0] * upf - ox) * sx, (pts[0][1] * upf - oy) * sy,
+                        (pts[1][0] * upf - ox) * sx, (pts[1][1] * upf - oy) * sy,
+                    )
+                    if abs(round(lvl / 15.0) * 15.0 - lvl) < 0.1:
+                        major_lines.append(ln)
+                    else:
+                        minor_lines.append(ln)
                 lvl += interval
 
-    cp.end()
-    view._contour_cache = (Elevation.version, wid, z, c_rect, pm)
+    if minor_lines or major_lines or cliff_lines or tick_lines:
+        cp = QPainter(pm)
+        cp.setRenderHint(QPainter.Antialiasing, True)
+        if minor_lines:
+            cp.setPen(QPen(QColor(226, 232, 240, 38), 1.0))
+            cp.drawLines(minor_lines)
+        if major_lines:
+            cp.setPen(QPen(QColor(248, 250, 252, 72), 1.5))
+            cp.drawLines(major_lines)
+        if cliff_lines:
+            cp.setPen(QPen(QColor(15, 23, 42, 165), 2.2))
+            cp.drawLines(cliff_lines)
+        if tick_lines:
+            cp.setPen(QPen(QColor(15, 23, 42, 130), 1.3))
+            cp.drawLines(tick_lines)
+        cp.end()
+    view._contour_cache = (cache_sig, z, c_rect, pm)
     p.drawPixmap(c_rect, pm, QRectF(0, 0, cw, ch))
 
 

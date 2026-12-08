@@ -34,9 +34,17 @@ class Vision:
 
     last_pos = {}
     last_range = {}
+    last_light_state = {}
     seen_owners = set()
     light_glows = []  # list of (QPainterPath, QColor, QPointF, float)
     shown_ids = set()
+
+    # Active-floor building AABB cache populated once per update_vision for O(1) hidden_in_fog checks
+    _active_buildings = []
+    # Per-token raycast cache keyed by wall-environment signature so stationary players/lights skip raycasting
+    _raycast_env_sig = None
+    _raycast_cache = {}
+    _light_raycast_cache = {}
 
     # Generation counter & per-vision-frame item-cull cache for O(1) Player Screen paint checks
     version = 0
@@ -115,6 +123,7 @@ def reset_explored(polys=()):
     Vision.explored_polys = []
     Vision.last_pos = {}
     Vision.last_range = {}
+    Vision.last_light_state = {}
     Vision.seen_owners = set()
     for flat in polys:
         pts = [(flat[i], flat[i + 1]) for i in range(0, len(flat) - 1, 2)]
@@ -142,6 +151,25 @@ def record_explored(tok, c: QPointF, R: float, pts, hits):
         if isinstance(owner, BuildingItem) and id(owner) not in Vision.seen_owners:
             Vision.seen_owners.add(id(owner))
             _append_explored_poly(owner.world_corners())
+
+
+def record_explored_light(ltok, c: QPointF, R: float, facing: float, cone: int, pts):
+    """Record a player-carried light's illuminated area into explored memory only when moved/rotated/enlarged."""
+    if not ltok.player or len(Vision.explored_polys) >= 400:
+        return
+    tid = id(ltok)
+    prev = Vision.last_light_state.get(tid)
+    if prev is not None:
+        last_c, last_r, last_facing, last_cone = prev
+        moved = QLineF(last_c, c).length() >= R * 0.45
+        grew = R > last_r + 1.0 or cone > last_cone + 1
+        ang_diff = abs(((facing - last_facing + 180.0) % 360.0) - 180.0) if cone < 359 else 0.0
+        rotated = ang_diff >= 22.0
+        if not (moved or grew or rotated):
+            return
+    Vision.last_light_state[tid] = (QPointF(c), float(R), float(facing), int(cone))
+    simple = pts[::2] if len(pts) > 40 else pts
+    _append_explored_poly(simple)
 
 
 def rect_intersects_paths(sbr: QRectF, path_list) -> bool:

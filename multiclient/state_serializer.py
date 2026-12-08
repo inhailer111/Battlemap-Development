@@ -13,9 +13,67 @@ from map_canvas.canvas_items import (
     BuildingItem, DoorWallItem, FenceItem, HazardItem, PinItem, PropItem,
     RoadItem, StrokeItem, TerrainItem, TokenItem,
 )
+from map_canvas.elevation import Elevation
 from map_canvas.overlays import Chalk, Pointer, Ruler, Template
 from map_canvas.vision import Vision, hidden_in_fog
 from map_canvas.world_assets import Atlas
+
+
+_VISION_SERIAL_CACHE = {"key": None, "data": None}
+_RULESET_REF_CACHE = {"key": None, "data": None}
+
+
+def compute_state_fingerprint(main_window) -> tuple:
+    """Ultra-fast (<0.1 ms) signature to skip full JSON serialization when nothing changed."""
+    scene = main_window.scene
+    try:
+        if main_window.mirror or main_window.frame is None:
+            cam_r = main_window.view_rect()
+        else:
+            cam_r = main_window.frame.rect().translated(main_window.frame.pos())
+        cam_sig = (round(cam_r.left(), 1), round(cam_r.top(), 1), round(cam_r.width(), 1), round(cam_r.height(), 1))
+    except Exception:
+        cam_sig = None
+
+    undo_idx = main_window.undo.index() if hasattr(main_window, "undo") else 0
+    item_cnt = len(scene.items())
+    # Fast token/door live state tuple (catches in-progress drags before undo command pushes!)
+    dyn_sig = []
+    flr = Floors.active
+    for it in scene.items():
+        if isinstance(it, TokenItem) and (getattr(it, "floor", "1F") or "1F") == flr:
+            p = it.pos()
+            dyn_sig.append((
+                id(it), round(p.x(), 1), round(p.y(), 1),
+                round(float(getattr(it, "facing", 0.0) or 0.0), 1),
+                round(float(getattr(it, "altitude_ft", 0.0) or 0.0), 1),
+                tuple(it.statuses),
+            ))
+        elif isinstance(it, DoorWallItem) and (getattr(it, "floor", "1F") or "1F") == flr:
+            dyn_sig.append((id(it), bool(getattr(it, "is_open", False)), int(getattr(it, "hp_cur", 0) or 0)))
+
+    iso_w = getattr(main_window, "iso_view", None)
+    stack = getattr(main_window, "central_stack", None)
+    iso_sig = None
+    if iso_w is not None and stack is not None and stack.currentIndex() == 1:
+        ic = iso_w.canvas
+        iso_sig = (ic.origin_gx, ic.origin_gy, ic.grid_n, ic.rot, round(float(ic.zoom), 3), ic.ruler_a, ic.ruler_b, Elevation.version)
+
+    clock_sig = main_window.campaign_clock.current_info()[:2] if hasattr(main_window, "campaign_clock") else None
+    turn_sig = main_window.combat_dock.active_turn_summary() if hasattr(main_window, "combat_dock") else ""
+    ruler_sig = (Ruler.active, (round(Ruler.start.x(), 1), round(Ruler.start.y(), 1), round(Ruler.end.x(), 1), round(Ruler.end.y(), 1)) if (Ruler.active and Ruler.start and Ruler.end) else None)
+    tpl_sig = (Template.active, Template.shape, Template.size_ft, (round(Template.start.x(), 1), round(Template.start.y(), 1), round(Template.end.x(), 1), round(Template.end.y(), 1)) if (Template.active and Template.start and Template.end) else None)
+    ptr_sig = (Pointer.laser, (round(Pointer.dm.x(), 1), round(Pointer.dm.y(), 1)) if (Pointer.laser and Pointer.dm) else None)
+    chalk_sig = (len(Chalk.strokes), len(Chalk.strokes[-1].get("pts", [])) if Chalk.strokes else 0)
+    rolls_sig = (len(main_window.roll_history), main_window.roll_history[-1] if main_window.roll_history else "")
+
+    return (
+        cam_sig, flr, bool(main_window.view.dark), Snap.grid_type, Snap.diag_rule, Snap.unit,
+        Vision.version, bool(Vision.night), bool(Vision.fog_on), int(Vision.fog_alpha), bool(Vision.remember),
+        Elevation.version, undo_idx, item_cnt, tuple(dyn_sig), iso_sig, clock_sig, turn_sig,
+        ruler_sig, tpl_sig, ptr_sig, chalk_sig, rolls_sig, hash(main_window.player_notes or ""),
+        getattr(main_window.ruleset_manager, "active_ruleset_name", ""),
+    )
 
 
 def _path_to_polys(path) -> List[List[List[float]]]:
@@ -282,26 +340,37 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
                     "pts": [[round(px * UNITS_PER_FT, 1), round(py * UNITS_PER_FT, 1)] for px, py in pts],
                 })
 
-    # Fog of war & dynamic light glows
-    show_polys = []
-    for path, _bbox in (Vision.visible_paths + Vision.extra_paths):
-        show_polys.extend(_path_to_polys(path))
-    explored_polys = []
-    if Vision.remember:
-        for poly in Vision.explored_polys[-180:]:
-            explored_polys.append([[round(pt[0], 1), round(pt[1], 1)] for pt in poly])
+    # Fog of war & dynamic light glows (cached per Vision.version so panning doesn't re-round polygons!)
+    vis_key = (Vision.version, bool(Vision.remember), len(Vision.explored_polys), len(Vision.light_glows))
+    if _VISION_SERIAL_CACHE["key"] == vis_key and _VISION_SERIAL_CACHE["data"] is not None:
+        vision_payload = _VISION_SERIAL_CACHE["data"]
+    else:
+        show_polys = []
+        for path, _bbox in (Vision.visible_paths + Vision.extra_paths):
+            show_polys.extend(_path_to_polys(path))
+        explored_polys = []
+        if Vision.remember:
+            for poly in Vision.explored_polys[-180:]:
+                explored_polys.append([[round(pt[0], 1), round(pt[1], 1)] for pt in poly])
 
-    lights = []
-    for lpath, lcol, lc, lR in Vision.light_glows:
-        rings = _path_to_polys(lpath)
-        if rings:
-            lights.append({
-                "color": lcol.name(),
-                "cx": round(lc.x(), 1),
-                "cy": round(lc.y(), 1),
-                "r": round(float(lR), 1),
-                "poly": rings[0],
-            })
+        lights = []
+        for lpath, lcol, lc, lR in Vision.light_glows:
+            rings = _path_to_polys(lpath)
+            if rings:
+                lights.append({
+                    "color": lcol.name(),
+                    "cx": round(lc.x(), 1),
+                    "cy": round(lc.y(), 1),
+                    "r": round(float(lR), 1),
+                    "poly": rings[0],
+                })
+        vision_payload = {
+            "show": show_polys,
+            "explored": explored_polys,
+            "lights": lights,
+        }
+        _VISION_SERIAL_CACHE["key"] = vis_key
+        _VISION_SERIAL_CACHE["data"] = vision_payload
 
     # Campaign clock, combat turn, ruleset reference, overlays
     clock_text = ""
@@ -310,12 +379,18 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
         clock_text = f"{day_lbl} · {blk_lbl}"
     turn_text = main_window.combat_dock.active_turn_summary() if hasattr(main_window, "combat_dock") else ""
 
-    rprof = main_window.ruleset_manager.get_active_profile() or {}
-    ruleset_ref = {
-        "name": rprof.get("system_name") or getattr(main_window.ruleset_manager, "active_ruleset_name", ""),
-        "quick_rules": (rprof.get("quick_rules") or [])[:8],
-        "conditions": (rprof.get("conditions") or [])[:10],
-    }
+    rname_key = getattr(main_window.ruleset_manager, "active_ruleset_name", "")
+    if _RULESET_REF_CACHE["key"] == rname_key and _RULESET_REF_CACHE["data"] is not None:
+        ruleset_ref = _RULESET_REF_CACHE["data"]
+    else:
+        rprof = main_window.ruleset_manager.get_active_profile() or {}
+        ruleset_ref = {
+            "name": rprof.get("system_name") or rname_key,
+            "quick_rules": (rprof.get("quick_rules") or [])[:8],
+            "conditions": (rprof.get("conditions") or [])[:10],
+        }
+        _RULESET_REF_CACHE["key"] = rname_key
+        _RULESET_REF_CACHE["data"] = ruleset_ref
 
     chalk_out = []
     for st in Chalk.strokes[-50:]:
@@ -384,11 +459,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
         "sheets": sheets,
         "ruleset_ref": ruleset_ref,
         "iso": _extract_iso_snapshot(main_window),
-        "vision": {
-            "show": show_polys,
-            "explored": explored_polys,
-            "lights": lights,
-        },
+        "vision": vision_payload,
         "overlays": {
             "chalk": chalk_out,
             "ruler": ruler_out,

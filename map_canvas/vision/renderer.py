@@ -12,11 +12,11 @@ from core.config import UNITS_PER_FT, Floors
 from map_canvas.canvas_items import (
     BuildingItem, DoorWallItem, FenceItem, RevealItem, TokenItem,
 )
-from map_canvas.vision.environment import gather_environment_walls, owner_shape
+from map_canvas.vision.environment import gather_environment_walls, owner_shape, query_walls_from_index
 from map_canvas.vision.raycast import visibility_cone_polygon, visibility_polygon
 from map_canvas.vision.state import (
     Vision, _append_explored_poly, normalize_path_cw, poly_path,
-    record_explored, vision_range_ft,
+    record_explored, record_explored_light, vision_range_ft,
 )
 
 
@@ -24,6 +24,9 @@ def update_vision(scene):
     """Recompute player vision polygons, dynamic light cones, and explored fog masks for the active floor."""
     active_floor = Floors.active
     tokens, lights, reveals = [], [], []
+    active_buildings = []
+    wall_candidates = []
+    openings = []
     for it in scene.items():
         if getattr(it, "floor", "1F") != active_floor:
             continue
@@ -32,24 +35,69 @@ def update_vision(scene):
                 tokens.append(it)
             if getattr(it, "light_ft", 0) > 0:
                 lights.append(it)
+        elif isinstance(it, BuildingItem):
+            sbr = it.sceneBoundingRect()
+            bx0, by0, bx1, by1 = sbr.left(), sbr.top(), sbr.right(), sbr.bottom()
+            active_buildings.append((bx0, by0, bx1, by1, it))
+            if not it.has_player_inside:
+                wall_candidates.append((bx0, by0, bx1, by1, it))
+        elif isinstance(it, DoorWallItem):
+            if not it.blocks_vision():
+                pos = it.pos()
+                px, py = pos.x(), pos.y()
+                pts = it.pts
+                for i in range(len(pts) - 1):
+                    openings.append((
+                        pts[i].x() + px, pts[i].y() + py,
+                        pts[i + 1].x() + px, pts[i + 1].y() + py,
+                    ))
+            else:
+                sbr = it.sceneBoundingRect()
+                wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
+        elif isinstance(it, FenceItem):
+            if it.style != "Wood":
+                sbr = it.sceneBoundingRect()
+                wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
         elif isinstance(it, RevealItem):
             reveals.append(it)
 
+    Vision._active_buildings = active_buildings
     Vision.players = len(tokens)
     Vision.light_glows = []
+    seg_cache = {}
+
+    # Cheap environment signature: if walls/doors/buildings/floor didn't change, stationary tokens & lights reuse cached raycasts!
+    env_sig = (
+        active_floor,
+        tuple((id(it), round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)) for x0, y0, x1, y1, it in wall_candidates),
+        tuple(openings),
+    )
+    if Vision._raycast_env_sig != env_sig:
+        Vision._raycast_env_sig = env_sig
+        Vision._raycast_cache.clear()
+        Vision._light_raycast_cache.clear()
+    rc_cache = Vision._raycast_cache
+    lrc_cache = Vision._light_raycast_cache
 
     # 1. Compute raycasted dynamic light glows (torches, campfires, flares, directional flashlights)
     light_polys = []
     for ltok in lights:
         lc = ltok.center()
         lR = float(ltok.light_ft) * UNITS_PER_FT
-        l_walls = gather_environment_walls(scene, active_floor, lc, lR)
         cone = int(getattr(ltok, "light_cone", 360) or 360)
         facing = float(getattr(ltok, "facing", 0.0) or 0.0)
-        lpts, lhits = visibility_cone_polygon(lc.x(), lc.y(), lR, facing, cone, l_walls)
-        lpath = poly_path(lpts)
+        tid = id(ltok)
+        lkey = (round(lc.x(), 1), round(lc.y(), 1), round(lR, 1), round(facing, 1), cone)
+        cached_l = lrc_cache.get(tid)
+        if cached_l is not None and cached_l[0] == lkey:
+            _, lpts, lhits, lpath = cached_l
+        else:
+            l_walls = query_walls_from_index(wall_candidates, openings, lc, lR, seg_cache)
+            lpts, lhits = visibility_cone_polygon(lc.x(), lc.y(), lR, facing, cone, l_walls)
+            lpath = poly_path(lpts)
+            lrc_cache[tid] = (lkey, lpts, lhits, lpath)
         Vision.light_glows.append((lpath, QColor(ltok.light_color), lc, lR))
-        light_polys.append((ltok, lpts, lhits, lpath))
+        light_polys.append((ltok, lc, lR, facing, cone, lpts, lhits, lpath))
 
     if not Vision.fog_on or (not tokens and not reveals and not lights):
         Vision.visible = QPainterPath()
@@ -94,21 +142,28 @@ def update_vision(scene):
     for tok in tokens:
         c = tok.center()
         R = vision_range_ft(tok) * UNITS_PER_FT
-        near_walls = gather_environment_walls(scene, active_floor, c, R)
-        pts, hits = visibility_polygon(c.x(), c.y(), R, near_walls)
-        _add_visible(poly_path(pts))
+        tid = id(tok)
+        tkey = (round(c.x(), 1), round(c.y(), 1), round(R, 1))
+        cached_t = rc_cache.get(tid)
+        if cached_t is not None and cached_t[0] == tkey:
+            _, pts, hits, tpath = cached_t
+        else:
+            near_walls = query_walls_from_index(wall_candidates, openings, c, R, seg_cache)
+            pts, hits = visibility_polygon(c.x(), c.y(), R, near_walls)
+            tpath = poly_path(pts)
+            rc_cache[tid] = (tkey, pts, hits, tpath)
+        _add_visible(tpath)
         for owner in hits:
             _add_owner(owner)
         if Vision.remember:
             record_explored(tok, c, R, pts, hits)
 
-    for ltok, lpts, lhits, lpath in light_polys:
+    for ltok, lc, lR, facing, cone, lpts, lhits, lpath in light_polys:
         _add_visible(lpath)
         for owner in lhits:
             _add_owner(owner)
-        if Vision.remember and ltok.player and len(Vision.explored_polys) < 400:
-            simple = lpts[::2] if len(lpts) > 40 else lpts
-            _append_explored_poly(simple)
+        if Vision.remember:
+            record_explored_light(ltok, lc, lR, facing, cone, lpts)
 
     for r in reveals:
         area = normalize_path_cw(r.area())
@@ -145,9 +200,10 @@ def ring(rect: QRectF, hole: QPainterPath) -> QPainterPath:
     return outer
 
 
-def _fill_fog_buffer(buf: QPixmap, vp_tf, scale_f: float, cull: QRectF, alpha: int, hole_paths, aa: bool):
+def _fill_fog_buffer(buf: QPixmap, vp_tf, scale_f: float, cull: QRectF, alpha: int, hole_paths, aa: bool, combined_path=None):
     buf.fill(QColor(5, 6, 10, alpha))
-    if not hole_paths:
+    has_combined = combined_path is not None and not combined_path.isEmpty()
+    if not hole_paths and not has_combined:
         return
     fp = QPainter(buf)
     if aa:
@@ -160,6 +216,8 @@ def _fill_fog_buffer(buf: QPixmap, vp_tf, scale_f: float, cull: QRectF, alpha: i
     fp.setPen(Qt.NoPen)
     fp.setBrush(QColor(0, 0, 0, 255))
     fp.setCompositionMode(QPainter.CompositionMode_DestinationOut)
+    if has_combined and combined_path.controlPointRect().intersects(cull):
+        fp.drawPath(combined_path)
     for path, bbox in hole_paths:
         if bbox.intersects(cull):
             fp.drawPath(path)
@@ -207,17 +265,17 @@ def _draw_combined_fog(p: QPainter, view, is_player: bool, fog: int, mem: int, t
         aa = not is_nav
 
         if Vision.remember:
-            _fill_fog_buffer(buf, vp_tf, scale_f, vp_scene, mem, show_holes, aa)
+            _fill_fog_buffer(buf, vp_tf, scale_f, vp_scene, mem, (), aa, combined_path=Vision.show)
             buf_top = getattr(view, "_fog_buf_top", None)
             if buf_top is None or buf_top.width() != pw or buf_top.height() != ph:
                 buf_top = QPixmap(pw, ph)
                 view._fog_buf_top = buf_top
-            _fill_fog_buffer(buf_top, vp_tf, scale_f, vp_scene, top, Vision.explored_paths + show_holes, aa)
+            _fill_fog_buffer(buf_top, vp_tf, scale_f, vp_scene, top, (), aa, combined_path=Vision.seen)
             cp = QPainter(buf)
             cp.drawPixmap(0, 0, buf_top)
             cp.end()
         else:
-            _fill_fog_buffer(buf, vp_tf, scale_f, vp_scene, fog, show_holes, aa)
+            _fill_fog_buffer(buf, vp_tf, scale_f, vp_scene, fog, (), aa, combined_path=Vision.show)
 
         view._fog_cache_key = cache_key
 

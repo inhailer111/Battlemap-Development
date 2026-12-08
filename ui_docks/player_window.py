@@ -685,23 +685,47 @@ class PlayerWindow(QMainWindow):
 
     def _roll_from_player(self, expr: str):
         who = self.active_player_label()
-        self.main.execute_dice_roll(expr, label=who, adv_override=self._adv_mode(), dc_override=self._active_pf2e_dc())
+        self.main.execute_dice_roll(
+            expr,
+            label=who,
+            adv_override=self._adv_mode(),
+            dc_override=self._active_pf2e_dc(),
+            player_roller=who,
+            roll_source="Player Screen",
+        )
 
     def _roll_from_sheet(self, expr: str, label: str):
-        self.main.execute_dice_roll(expr, label=label, adv_override=self._adv_mode(), dc_override=self._active_pf2e_dc())
+        who = self.active_player_label()
+        self.main.execute_dice_roll(
+            expr,
+            label=label,
+            adv_override=self._adv_mode(),
+            dc_override=self._active_pf2e_dc(),
+            player_roller=who,
+            roll_source="Player Screen",
+        )
 
     def _roll_custom(self):
         expr = self.custom_expr.text().strip() or "1d20"
         self._roll_from_player(expr)
 
     def _roll_contagion_damage(self, weapon_class: str, flat_mod: int, label: str):
-        self.main.execute_contagion_damage_roll(weapon_class, flat_mod, label=label)
+        who = self.active_player_label()
+        self.main.execute_contagion_damage_roll(
+            weapon_class, flat_mod, label=label, player_roller=who, roll_source="Player Screen"
+        )
 
     def _roll_opr_pool(self, count: int, target: int, modifier: int, label: str):
-        self.main.execute_opr_pool_roll(count, target, modifier, label=label)
+        who = self.active_player_label()
+        self.main.execute_opr_pool_roll(
+            count, target, modifier, label=label, player_roller=who, roll_source="Player Screen"
+        )
 
     def _roll_brp_skill(self, target_pct: int, bonus_dice: int, label: str):
-        self.main.execute_brp_roll(target_pct, bonus_dice, label=label)
+        who = self.active_player_label()
+        self.main.execute_brp_roll(
+            target_pct, bonus_dice, label=label, player_roller=who, roll_source="Player Screen"
+        )
 
     def _center_on_party_local(self):
         self.main.center_on_party()

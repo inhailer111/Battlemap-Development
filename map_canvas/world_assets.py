@@ -402,13 +402,18 @@ def render_dots(w, vr, z):
     if (i1 - i0 + 1) * (j1 - j0 + 1) > 3500:
         return {}
     seed, ppf, out = w.seed, z * UNITS_PER_FT, {}
+    max_odd = max(odds_by_name.values()) if odds_by_name else 0.80
     for j in range(j0, j1 + 1):
         for i in range(i0, i1 + 1):
+            # Reject cells above max biome density BEFORE expensive fBm terrain sampling!
+            roll = _hash2(i * 7 + 1, j * 13 + 5, seed + 77)
+            if roll > max_odd:
+                continue
             r1, r2 = _hash2(i, j, seed + 31), _hash2(j, i, seed + 57)
             x, y = (i + r1) * cell, (j + r2) * cell
             _, _, b = _sample_w_terrain_biome(w, x, y)
             odd = _dot_odds_for_biome(b, odds_by_id, odds_by_name)
-            if odd > 0 and _hash2(i * 7 + 1, j * 13 + 5, seed + 77) <= odd:
+            if odd > 0 and roll <= odd:
                 out.setdefault(b, []).append(((x - fx0) * ppf, (y - fy0) * ppf, 0.6 + 0.8 * r1))
     return out
 
