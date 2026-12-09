@@ -215,15 +215,33 @@ class MapView(QGraphicsView):
         if w is None:
             return
 
+        on_tv = bool(self.viewport().property("player_view"))
+        start_name = "" if on_tv else str(getattr(w, "starting_town_name", "") or "")
         draw_macro_lines = scale < 0.015
         towns_src = []
+        start_added = False
+        if start_name:
+            for s in getattr(w, "all_settlements", lambda: [])():
+                if s.name == start_name:
+                    towns_src.append({
+                        "x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT,
+                        "name": s.name, "kind": s.kind, "is_start": True,
+                    })
+                    start_added = True
+                    break
         for s in getattr(w, "cities", []):
+            if start_added and s.name == start_name:
+                continue
             towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "city"})
         if scale >= 0.00018:
             for s in getattr(w, "towns", []):
+                if start_added and s.name == start_name:
+                    continue
                 towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "town"})
         if scale >= 0.0008:
             for s in getattr(w, "villages", []):
+                if start_added and s.name == start_name:
+                    continue
                 towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "village"})
 
         counties = getattr(w, "counties", []) if scale < 0.0045 else []
@@ -330,34 +348,51 @@ class MapView(QGraphicsView):
             cx, cy = float(sp.x()), float(sp.y())
             if not vp_rect.contains(int(cx), int(cy)):
                 continue
-            pin_r = 6.0 if t.get("kind") == "city" else 4.4
+            is_start = bool(t.get("is_start", False))
+            pin_r = 7.5 if is_start else (6.0 if t.get("kind") == "city" else 4.4)
 
-            if draw_macro_lines:
+            if is_start:
+                # GM-only golden beacon rings around the Starting Town
+                painter.setBrush(QColor(250, 204, 21, 55))
+                painter.setPen(QPen(QColor("#facc15"), 2.0))
+                painter.drawEllipse(QPointF(cx, cy), 14.5, 14.5)
+                painter.setPen(QPen(QColor("#0f172a"), 1.8))
+                painter.setBrush(QColor("#f59e0b"))
+                painter.drawEllipse(QPointF(cx, cy), pin_r, pin_r)
+            elif draw_macro_lines:
                 painter.setPen(QPen(QColor("#f8fafc"), 1.6))
                 painter.setBrush(QColor("#2563eb") if t.get("kind") == "city" else QColor("#334155"))
                 painter.drawEllipse(QPointF(cx, cy), pin_r, pin_r)
 
-            name = str(t.get("name", "Town"))
+            raw_name = str(t.get("name", "Town"))
+            name = f"★ {raw_name} · STARTING TOWN" if is_start else raw_name
             tw = fm.horizontalAdvance(name)
             th = fm.height()
-            pad_x, pad_y = 6.0, 2.0
+            pad_x, pad_y = (8.0, 3.0) if is_start else (6.0, 2.0)
 
             chosen = None
             for ox, oy in offsets:
                 cand = QRectF(cx + ox, cy + oy - th, tw + pad_x * 2, th + pad_y * 2)
-                if not any(cand.intersects(r.adjusted(-3, -2, 3, 2)) for r in placed_rects):
+                if is_start or not any(cand.intersects(r.adjusted(-3, -2, 3, 2)) for r in placed_rects):
                     chosen = cand
                     break
             if chosen is None:
                 continue
             placed_rects.append(chosen)
 
-            painter.setBrush(QColor(15, 20, 30, 215))
-            border_col = QColor(96, 165, 250, 190) if t.get("kind") == "city" else QColor(148, 163, 184, 150)
-            painter.setPen(QPen(border_col, 1.0))
-            painter.drawRoundedRect(chosen, 4.0, 4.0)
-            painter.setPen(QColor("#f8fafc"))
-            painter.drawText(chosen, Qt.AlignmentFlag.AlignCenter, name)
+            if is_start:
+                painter.setBrush(QColor(24, 20, 8, 240))
+                painter.setPen(QPen(QColor("#facc15"), 1.8))
+                painter.drawRoundedRect(chosen, 5.0, 5.0)
+                painter.setPen(QColor("#fef08a"))
+                painter.drawText(chosen, Qt.AlignmentFlag.AlignCenter, name)
+            else:
+                painter.setBrush(QColor(15, 20, 30, 215))
+                border_col = QColor(96, 165, 250, 190) if t.get("kind") == "city" else QColor(148, 163, 184, 150)
+                painter.setPen(QPen(border_col, 1.0))
+                painter.drawRoundedRect(chosen, 4.0, 4.0)
+                painter.setPen(QColor("#f8fafc"))
+                painter.drawText(chosen, Qt.AlignmentFlag.AlignCenter, name)
 
         painter.restore()
 
@@ -996,8 +1031,15 @@ class MapView(QGraphicsView):
         if t == "select":
             super().mouseReleaseEvent(e)
             Snap.dragging = False
-            moves = [(it, old, it.pos()) for it, old in self._press_pos.items()
-                     if it.scene() is not None and it.pos() != old]
+            moves = []
+            for it, old in self._press_pos.items():
+                if it.scene() is not None and it.pos() != old:
+                    if Snap.on and not isinstance(it, TokenItem):
+                        snapped = snap_point_to_grid(it.pos())
+                        if snapped != it.pos():
+                            it.setPos(snapped)
+                    if it.pos() != old:
+                        moves.append((it, old, it.pos()))
             self._press_pos = {}
             if moves:
                 self.undo.push(MoveCommand(moves))

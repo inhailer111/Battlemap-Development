@@ -383,11 +383,10 @@ class TokenItem(Snappy, QGraphicsItem):
         p.restore()
 
 
-ENV_FLAGS = (QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable |
-             QGraphicsItem.ItemSendsGeometryChanges)
+ENV_FLAGS = (QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable)
 
 
-class PolyItem(PlayerSafe, Snappy, QGraphicsPathItem):
+class PolyItem(PlayerSafe, QGraphicsPathItem):
     kind = ""
     def __init__(self, pts, style, width=0):
         super().__init__()
@@ -550,7 +549,7 @@ class FenceItem(PolyItem):
             draw_structural_hp_badge(p, self.path().pointAtPercent(0.5), self.hp_cur, self.hp_max)
 
 
-class DoorWallItem(Snappy, QGraphicsPathItem):
+class DoorWallItem(QGraphicsPathItem):
     def __init__(self, pts, kind="door", is_open=False, is_door=None, hp_max=0, hp_cur=None):
         super().__init__()
         self.pts = [QPointF(p) for p in pts]
@@ -663,20 +662,23 @@ class DoorWallItem(Snappy, QGraphicsPathItem):
             p.drawPath(self.shape())
 
 
-class BuildingItem(Snappy, QGraphicsItem):
-    def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0, height_ft=0.0):
+class BuildingItem(QGraphicsItem):
+    def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0, height_ft=0.0,
+                 start_zone_job="", start_zone_color=""):
         super().__init__()
         self.kind, self.w, self.h, self.label = kind, w, h, label
         self.zone = zone or ""
         self.angle = float(angle or 0.0)
         self.height_ft = float(height_ft or 0.0)
         self.interior_done = bool(interior_done)
+        self.start_zone_job = str(start_zone_job or "")
+        self.start_zone_color = str(start_zone_color or "")
         self.has_player_inside = False
         self.floor = "1F"
         self.setFlags(ENV_FLAGS)
         self.setZValue(2)
-        self.setTransformOriginPoint(w / 2.0, h / 2.0)
         if abs(self.angle) > 1e-4:
+            self.setTransformOriginPoint(w / 2.0, h / 2.0)
             self.setRotation(self.angle)
 
     def world_corners(self):
@@ -712,6 +714,8 @@ class BuildingItem(Snappy, QGraphicsItem):
             self.zone = d["zone"] or ""
         if "angle" in d:
             self.angle = float(d["angle"] or 0.0)
+            if abs(self.angle) > 1e-4:
+                self.setTransformOriginPoint(self.w / 2.0, self.h / 2.0)
             self.setRotation(self.angle)
         if "height_ft" in d:
             self.height_ft = float(d["height_ft"] or 0.0)
@@ -746,6 +750,10 @@ class BuildingItem(Snappy, QGraphicsItem):
              "x": self.pos().x(), "y": self.pos().y()}
         if getattr(self, "height_ft", 0.0) > 0.0:
             d["height_ft"] = self.height_ft
+        if getattr(self, "start_zone_job", ""):
+            d["start_zone_job"] = self.start_zone_job
+            if getattr(self, "start_zone_color", ""):
+                d["start_zone_color"] = self.start_zone_color
         if getattr(self, "floor", "1F") != "1F":
             d["floor"] = self.floor
         return d
@@ -755,6 +763,8 @@ class BuildingItem(Snappy, QGraphicsItem):
         if br is None:
             self._refresh_geom_cache()
             br = self._brect
+        if getattr(self, "start_zone_job", ""):
+            return br.adjusted(-18.0, -18.0, 18.0, 18.0)
         return br
 
     def shape(self):
@@ -902,6 +912,75 @@ class BuildingItem(Snappy, QGraphicsItem):
         p.setBrush(Qt.NoBrush)
         p.setPen(wall_sel if (self.isSelected() and not on_tv) else wall_def)
         p.drawRect(self._r_full)
+
+        # GM-only Starting Zone highlight (high-contrast beacon halo + roof glow + zoom-resilient job pill; never shown to Players)
+        sz_job = getattr(self, "start_zone_job", "")
+        if sz_job and not on_tv:
+            sz_col = QColor(getattr(self, "start_zone_color", "") or "#facc15")
+            # 1. Soft outer halo glow so all 12 starting buildings pop out of dense town blocks
+            halo_col = QColor(sz_col)
+            halo_col.setAlpha(110)
+            halo_pen = QPen(halo_col, 10.0)
+            halo_pen.setCosmetic(True)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(halo_pen)
+            p.drawRect(self._r_full)
+
+            # 2. Vivid roof wash + crisp outer colored border + bright gold-white inner accent
+            tint = QColor(sz_col)
+            tint.setAlpha(110)
+            p.setPen(Qt.NoPen)
+            p.setBrush(tint)
+            p.drawRect(self._r_full)
+
+            outer_pen = QPen(sz_col, 4.4)
+            outer_pen.setCosmetic(True)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(outer_pen)
+            p.drawRect(self._r_full)
+
+            inner_pen = QPen(QColor("#fef08a"), 1.8, Qt.DashLine)
+            inner_pen.setCosmetic(True)
+            p.setPen(inner_pen)
+            p.drawRect(self._r_full)
+
+            # 3. Zoom-resilient GM-only beacon/badge visible across ALL town zoom levels (0.015 .. 2.0+)
+            if z >= 0.015:
+                view_parent = widget.parent() if widget is not None else None
+                if not getattr(view_parent, "_is_navigating", False):
+                    p.save()
+                    p.translate(w * 0.5, h * 0.5 if w * z < 34.0 else 0.0)
+                    if abs(self.angle) > 1e-4:
+                        p.rotate(-self.angle)
+                    inv_z = 1.0 / z
+                    p.scale(inv_z, inv_z)
+                    if w * z < 26.0:
+                        # Compact glowing star beacon at wide town-overview zoom
+                        p.setBrush(sz_col)
+                        p.setPen(QPen(QColor("#fef08a"), 1.8))
+                        p.drawEllipse(QPointF(0.0, 0.0), 6.5, 6.5)
+                        p.setPen(QColor("#0f172a"))
+                        bf = QFont()
+                        bf.setBold(True)
+                        bf.setPixelSize(9)
+                        p.setFont(bf)
+                        p.drawText(QRectF(-7.0, -7.0, 14.0, 14.0), Qt.AlignCenter, "★")
+                    else:
+                        tag_font = QFont()
+                        tag_font.setBold(True)
+                        tag_font.setPixelSize(10)
+                        p.setFont(tag_font)
+                        tfm = QFontMetricsF(tag_font)
+                        tag_txt = tfm.elidedText(f"★ {sz_job}", Qt.ElideRight, max(78.0, w * z))
+                        tw = tfm.horizontalAdvance(tag_txt) + 12.0
+                        tbox = QRectF(-tw * 0.5, -18.0 if w * z >= 34.0 else -8.0, tw, 16.0)
+                        p.setBrush(QColor(15, 23, 42, 240))
+                        p.setPen(QPen(sz_col, 1.6))
+                        p.drawRoundedRect(tbox, 4.0, 4.0)
+                        p.setPen(QColor("#fef08a"))
+                        p.drawText(tbox, Qt.AlignCenter, tag_txt)
+                    p.restore()
+
         if self._r_door is not None and w * z >= 18.0:
             p.setPen(Qt.NoPen)
             p.setBrush(_DOOR_NOTCH_BRUSH)
@@ -969,7 +1048,7 @@ class TerrainItem(QGraphicsPathItem):
         return d
 
 
-class PropItem(Snappy, QGraphicsItem):
+class PropItem(QGraphicsItem):
     def __init__(self, kind, w, h, rot=0):
         super().__init__()
         self.kind, self.w, self.h, self.rot = kind, w, h, rot
@@ -978,8 +1057,9 @@ class PropItem(Snappy, QGraphicsItem):
         self._r_dst = QRectF(0, 0, w, h)
         self.setFlags(ENV_FLAGS)
         self.setZValue(4)
-        self.setTransformOriginPoint(w / 2, h / 2)
-        self.setRotation(rot)
+        if rot:
+            self.setTransformOriginPoint(w / 2, h / 2)
+            self.setRotation(rot)
 
     def boundingRect(self):
         return self._brect
@@ -1118,7 +1198,8 @@ def item_from_dict(d):
         )
     elif t == "building":
         it = BuildingItem(d["kind"], d["w"], d["h"], d.get("label", ""), d.get("interior_done", False),
-                          d.get("zone", ""), d.get("angle", 0.0), d.get("height_ft", 0.0))
+                          d.get("zone", ""), d.get("angle", 0.0), d.get("height_ft", 0.0),
+                          d.get("start_zone_job", ""), d.get("start_zone_color", ""))
     elif t == "road":
         it = RoadItem([QPointF(x, y) for x, y in d["pts"]], d["style"],
                       d["width_ft"] if "width_ft" in d else d["width"] * 5)

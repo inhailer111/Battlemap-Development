@@ -1,16 +1,20 @@
 import html as _html
+import math
 import random
-from PySide6.QtCore import Qt, QPointF
+from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDockWidget, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea,
-    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFormLayout,
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPushButton, QScrollArea, QTabWidget, QTextEdit, QVBoxLayout,
+    QWidget,
 )
-from core.config import CELL, UNITS_PER_FT, auto_initials, spiral_offsets
+from core.config import CELL, UNITS_PER_FT, Floors, auto_initials, spiral_offsets
 from core.clock_dice import roll_custom_table
-from map_canvas.canvas_items import TokenItem
-from map_canvas.overlays import AddCommand
+from map_canvas.authoring_items import PinItem
+from map_canvas.canvas_items import BuildingItem, RoadItem, TokenItem
+from map_canvas.overlays import AddCommand, MoveCommand, RemoveCommand
 from map_canvas.vision import Vision
+from map_canvas.world_assets import Atlas
 
 
 SCAVENGE_ZONES = [
@@ -50,6 +54,155 @@ KIND_TO_SCAVENGE = {
     "shop": "Gas Station / Convenience Store",
     "market": "Gas Station / Convenience Store",
 }
+
+# Maps each of the 12 Contagion Job Backgrounds to:
+#   (priority_label_or_kind_keywords, fallback_building_(kind, label, zone, w_ft, h_ft), pin_color_hex, prefer_edge)
+JOB_START_ZONE_SPECS = {
+    "IT / Systems Administrator": (
+        ("data center", "relay", "server", "office"),
+        ("relay", "Data Center", "commercial", 55.0, 35.0),
+        "#38bdf8",
+        False,
+    ),
+    "Paramedic / Nurse": (
+        ("hospital", "clinic", "pharmacy", "medbay"),
+        ("clinic", "Hospital", "medical", 65.0, 40.0),
+        "#ef4444",
+        False,
+    ),
+    "Firefighter": (
+        ("fire stn", "fire_station", "firehouse", "fire"),
+        ("fire_station", "Fire Stn", "commercial", 60.0, 40.0),
+        "#f97316",
+        False,
+    ),
+    "Patrol Police Officer": (
+        ("police hq", "police", "precinct", "gun shop"),
+        ("police", "Police HQ", "police", 60.0, 40.0),
+        "#3b82f6",
+        False,
+    ),
+    "Military Veteran": (
+        ("veterans hall", "bunker", "gun shop", "hall"),
+        ("hall", "Veterans Hall", "commercial", 55.0, 35.0),
+        "#16a34a",
+        False,
+    ),
+    "Security Guard": (
+        ("mall", "supermarket", "market", "security"),
+        ("market", "Mall", "commercial", 65.0, 45.0),
+        "#6366f1",
+        False,
+    ),
+    "Janitor / Custodian": (
+        ("sanitation", "custodial", "maintenance", "school"),
+        ("warehouse", "Sanitation Bay", "industrial", 55.0, 35.0),
+        "#14b8a6",
+        False,
+    ),
+    "Construction Worker": (
+        ("construction", "hardware", "workshop", "job site"),
+        ("hardware", "Construction", "hardware", 60.0, 35.0),
+        "#eab308",
+        False,
+    ),
+    "Auto Mechanic": (
+        ("auto repair", "repair garage", "garage", "gas station"),
+        ("hardware", "Auto Repair", "hardware", 55.0, 35.0),
+        "#f59e0b",
+        False,
+    ),
+    "Delivery Driver / Courier": (
+        ("sorting hub", "sorting", "depot", "delivery"),
+        ("depot", "Sorting Hub", "industrial", 60.0, 35.0),
+        "#a855f7",
+        False,
+    ),
+    "Warehouse Worker / Logistics": (
+        ("cold storage", "warehouse", "logistics", "depot"),
+        ("warehouse", "Cold Storage", "industrial", 65.0, 40.0),
+        "#64748b",
+        False,
+    ),
+    "Park Ranger / Hunter": (
+        ("ranger outpost", "ranger", "cabin", "cottage"),
+        ("cottage", "Ranger Outpost", "residential", 45.0, 30.0),
+        "#22c55e",
+        True,
+    ),
+}
+
+START_ZONE_PIN_PREFIX = "Start:"
+
+
+class StartingZonesDialog(QDialog):
+    """Session 0 tool to designate a town on the map and place/pin Contagion Starting Zones."""
+
+    def __init__(self, dock: "ContagionGMDock", towns: list, party_count: int, parent=None):
+        super().__init__(parent or dock.main)
+        self.setWindowTitle("Session 0 — Place Contagion Starting Zones in Town")
+        self.resize(450, 290)
+        self._towns = towns  # list of (display_label, settlement_or_None)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "Designate one town on your map as the <b>Outbreak Starting Town</b>. "
+            "Matches existing landmarks (Hospital, Police HQ, Fire Stn, etc.), adds any missing "
+            "job buildings cleanly on open lots, and drops clickable Map Pins with all Tier 1–4 details."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#cbd5e1; font-size:11px;")
+        lay.addWidget(intro)
+
+        form = QFormLayout()
+        form.setSpacing(7)
+
+        self.town_combo = QComboBox()
+        for lbl, _s in towns:
+            self.town_combo.addItem(lbl)
+        form.addRow("Target Town", self.town_combo)
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("All 12 Job Starting Zones (Complete Starting Town)", "all12")
+        self.mode_combo.addItem(
+            f"Active Party Tokens Only ({party_count} player token{'s' if party_count != 1 else ''})",
+            "party",
+        )
+        form.addRow("Placement Mode", self.mode_combo)
+        lay.addLayout(form)
+
+        self.chk_visible = QCheckBox("Show Starting Zone pins on Player Screen (unchecked = GM-only highlight)")
+        self.chk_visible.setChecked(False)
+        lay.addWidget(self.chk_visible)
+
+        self.chk_move_party = QCheckBox("Move active party tokens to their matched starting buildings")
+        self.chk_move_party.setChecked(party_count > 0)
+        lay.addWidget(self.chk_move_party)
+
+        self.chk_clear_old = QCheckBox("Clear previous 'Start:' pins before placing")
+        self.chk_clear_old.setChecked(True)
+        lay.addWidget(self.chk_clear_old)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Place Starting Zones")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def selected_options(self) -> dict:
+        idx = self.town_combo.currentIndex()
+        settlement = self._towns[idx][1] if 0 <= idx < len(self._towns) else None
+        town_label = self._towns[idx][0] if 0 <= idx < len(self._towns) else "Town"
+        return {
+            "settlement": settlement,
+            "town_label": town_label,
+            "mode": self.mode_combo.currentData() or "all12",
+            "visible_to_players": self.chk_visible.isChecked(),
+            "move_party": self.chk_move_party.isChecked(),
+            "clear_old": self.chk_clear_old.isChecked(),
+        }
 
 
 def _lookup_band(rows: list, roll: int):
@@ -213,6 +366,29 @@ class ContagionGMDock(QDockWidget):
         lay.addWidget(self.contagion_container)
         lay_orig = lay
         lay = clay
+
+        # ---- 0. Session 0: Starting Town & Starting Zones
+        sz_row = QHBoxLayout()
+        sz_row.setSpacing(4)
+        b_jump_start = QPushButton("★ Starting Town")
+        b_jump_start.setToolTip("Jump the DM camera straight to the world's highlighted Starting Town")
+        b_jump_start.setStyleSheet(
+            "QPushButton { background:#78350f; border-color:#f59e0b; color:#fef3c7; font-weight:bold; padding:5px 6px; }"
+            "QPushButton:hover { background:#92400e; }"
+        )
+        b_jump_start.clicked.connect(self.jump_to_starting_town)
+        b_start_zones = QPushButton("Starting Zones...")
+        b_start_zones.setToolTip(
+            "Choose a town and place/re-highlight all 12 Contagion job starting zones (or active party start locations)"
+        )
+        b_start_zones.setStyleSheet(
+            "QPushButton { background:#065f46; border-color:#10b981; color:#ecfdf5; font-weight:bold; padding:5px 6px; }"
+            "QPushButton:hover { background:#047857; }"
+        )
+        b_start_zones.clicked.connect(self.open_starting_zones_dialog)
+        sz_row.addWidget(b_jump_start, 1)
+        sz_row.addWidget(b_start_zones, 1)
+        lay.addLayout(sz_row)
 
         # ---- 1. 2-Step Scavenging & Condition
         gb_scav = QGroupBox("2-Step Scavenging (Loot + Condition)")
@@ -712,3 +888,385 @@ class ContagionGMDock(QDockWidget):
             self.main.undo.push(AddCommand(self.main.scene, created, f"Spawn {len(created)} Infected"))
             self.main.refresh_token_list()
             self.main.statusBar().showMessage(f"Spawned {len(created)} Contagion infected near view center.")
+
+    # ------------------------------------------------------------------ Session 0: Starting Zones in Town
+    def jump_to_starting_town(self):
+        """Jump the DM view smoothly to the world's designated Starting Town (or first 'Start:' pin)."""
+        w = getattr(Atlas, "current", None)
+        st = w.get_starting_town() if (w is not None and hasattr(w, "get_starting_town")) else None
+        if st is not None and hasattr(self.main, "go_to_settlement"):
+            self.main.go_to_settlement(st)
+            self.main.statusBar().showMessage(f"Jumped to Starting Town: {st.name} (all starting zones highlighted for GM).")
+            return
+        # Fallback for manual maps without Atlas: center on the first 'Start:' pin
+        pins = [
+            it for it in self.main.scene.items()
+            if isinstance(it, PinItem) and str(it.title).startswith(START_ZONE_PIN_PREFIX)
+        ]
+        if pins:
+            self.main.view.centerOn(pins[0].pos())
+            self.main.statusBar().showMessage(f"Centered on {pins[0].title}.")
+        else:
+            self.open_starting_zones_dialog()
+
+    def _available_towns(self):
+        """Return [(display_label, settlement_or_None)] with designated Starting Town first."""
+        view_c = self.main.view.mapToScene(self.main.view.viewport().rect().center())
+        vcx_ft = view_c.x() / UNITS_PER_FT
+        vcy_ft = view_c.y() / UNITS_PER_FT
+        w = getattr(Atlas, "current", None)
+        start_name = str(getattr(w, "starting_town_name", "") or "") if w is not None else ""
+        towns = []
+        if w is not None and hasattr(w, "all_settlements"):
+            cands = [s for s in w.all_settlements() if getattr(s, "kind", "") in ("city", "town", "village")]
+            # Designated Starting Town first, then Towns, then Cities, then Villages
+            kind_order = {"town": 0, "city": 1, "village": 2}
+            cands.sort(
+                key=lambda s: (
+                    0 if (start_name and s.name == start_name) else 1,
+                    kind_order.get(s.kind, 3),
+                    math.hypot(s.x - vcx_ft, s.y - vcy_ft),
+                )
+            )
+            for s in cands:
+                dist_mi = math.hypot(s.x - vcx_ft, s.y - vcy_ft) / 5280.0
+                prefix = "★ [STARTING TOWN] " if (start_name and s.name == start_name) else ""
+                lbl = f"{prefix}{s.name} ({s.kind.capitalize()} · {dist_mi:.1f} mi)"
+                towns.append((lbl, s))
+        towns.append(("Current View Center (Manual / Custom Town)", None))
+        return towns
+
+    def _materialize_town_chunks(self, settlement, district_r_ft: float = 650.0):
+        """Ensure procedural world chunks covering a playable starting district around `settlement` are loaded."""
+        if settlement is None:
+            return
+        if hasattr(self.main, "preload_town_core"):
+            self.main.preload_town_core(settlement, max_radius_ft=district_r_ft, show_wait_cursor=False)
+            return
+        w = getattr(Atlas, "current", None)
+        if w is None or not hasattr(w, "plan_chunk"):
+            return
+        bx0, by0, bx1, by1 = settlement.bbox()
+        r_cap = max(350.0, float(district_r_ft))
+        bx0 = max(bx0, settlement.x - r_cap)
+        bx1 = min(bx1, settlement.x + r_cap)
+        by0 = max(by0, settlement.y - r_cap)
+        by1 = min(by1, settlement.y + r_cap)
+        ch = float(getattr(w, "CHUNK_FT", 250))
+        done = getattr(w, "done", None)
+        if done is None:
+            done = set()
+            setattr(w, "done", done)
+        numbers = {}
+        added_any = False
+        self.main._batch_adding = True
+        try:
+            for cx in range(math.floor(bx0 / ch), math.floor(bx1 / ch) + 1):
+                for cy in range(math.floor(by0 / ch), math.floor(by1 / ch) + 1):
+                    key = (cx, cy)
+                    if key not in done:
+                        self.main.instantiate(w.plan_chunk(*key), numbers)
+                        done.add(key)
+                        added_any = True
+        finally:
+            self.main._batch_adding = False
+        if added_any:
+            self.main.schedule_vision()
+
+    def _find_open_lot(self, center_u: QPointF, radius_u: float, w_u: float, h_u: float, prefer_edge: bool, extra_rects: list):
+        """Find a clean, grid-snapped, non-overlapping lot inside/around a town clear of buildings and roads."""
+        scene = self.main.scene
+        flr = Floors.active
+        search_r = radius_u * 1.45
+        qrect = QRectF(center_u.x() - search_r, center_u.y() - search_r, search_r * 2.0, search_r * 2.0)
+        b_rects = list(extra_rects)
+        road_shapes = []
+        for it in scene.items(qrect):
+            if (getattr(it, "floor", "1F") or "1F") != flr:
+                continue
+            if isinstance(it, BuildingItem):
+                b_rects.append(it.sceneBoundingRect())
+            elif isinstance(it, RoadItem):
+                rp = it.shape().translated(it.pos())
+                road_shapes.append((rp, rp.boundingRect()))
+
+        pad = 12.0 * UNITS_PER_FT
+        radii = (
+            [radius_u * f for f in (0.95, 1.12, 1.28, 0.78, 1.42)]
+            if prefer_edge
+            else [radius_u * f for f in (0.28, 0.48, 0.68, 0.88, 1.08, 1.26)]
+        )
+        for rad in radii:
+            steps = 20
+            for k in range(steps):
+                ang = (2.0 * math.pi * k) / steps + 0.17
+                tx = round((center_u.x() + math.cos(ang) * rad - w_u * 0.5) / CELL) * CELL
+                ty = round((center_u.y() + math.sin(ang) * rad - h_u * 0.5) / CELL) * CELL
+                cand = QRectF(tx, ty, w_u, h_u)
+                padded = cand.adjusted(-pad, -pad, pad, pad)
+                if any(padded.intersects(br) for br in b_rects):
+                    continue
+                if any(rb.intersects(padded) and rp.intersects(padded) for rp, rb in road_shapes):
+                    continue
+                return QPointF(tx, ty)
+        # Safe perimeter fallback
+        tx = round((center_u.x() + radius_u * 1.15) / CELL) * CELL
+        ty = round((center_u.y() - h_u * 0.5) / CELL) * CELL
+        return QPointF(tx, ty)
+
+    def open_starting_zones_dialog(self):
+        towns = self._available_towns()
+        party = [it for it in self.main.scene.items() if isinstance(it, TokenItem) and it.player]
+        dlg = StartingZonesDialog(self, towns, len(party), parent=self.main)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        opts = dlg.selected_options()
+        self.place_starting_zones_in_town(
+            settlement=opts["settlement"],
+            mode=opts["mode"],
+            visible_to_players=opts["visible_to_players"],
+            move_party=opts["move_party"],
+            clear_old=opts["clear_old"],
+        )
+
+    def place_starting_zones_in_town(
+        self,
+        settlement=None,
+        mode: str = "all12",
+        visible_to_players: bool = False,
+        move_party: bool = False,
+        clear_old: bool = True,
+        push_undo: bool = True,
+        center_camera: bool = True,
+    ):
+        """Match/stamp Contagion Starting Zone buildings, GM-only roof highlights & Map Pins inside one town."""
+        scene = self.main.scene
+        flr = Floors.active
+        w = getattr(Atlas, "current", None)
+        if settlement is not None:
+            district_r_ft = max(260.0, min(float(getattr(settlement, "radius", 420.0) or 420.0), 620.0))
+            self._materialize_town_chunks(settlement, district_r_ft=district_r_ft)
+            center_u = QPointF(settlement.x * UNITS_PER_FT, settlement.y * UNITS_PER_FT)
+            radius_u = district_r_ft * UNITS_PER_FT
+            town_name = settlement.name
+            if w is not None:
+                w.starting_town_name = town_name
+        else:
+            center_u = self.main.view.mapToScene(self.main.view.viewport().rect().center())
+            radius_u = 360.0 * UNITS_PER_FT
+            town_name = "Current Town"
+
+        jobs = self._contagion_data().get("character_options", {}).get("jobs", [])
+        jobs_by_name = {j.get("name", ""): j for j in jobs if j.get("name")}
+        party_tokens = [it for it in scene.items() if isinstance(it, TokenItem) and it.player and (getattr(it, "floor", "1F") or "1F") == flr]
+
+        def _resolve_job(raw_name: str):
+            if raw_name in jobs_by_name:
+                return jobs_by_name[raw_name]
+            low = raw_name.lower().strip()
+            if low:
+                for j in jobs:
+                    jn = str(j.get("name", "")).lower()
+                    head = jn.split("/")[0].strip()
+                    if low in jn or (head and head in low):
+                        return j
+            return jobs[0] if jobs else {"name": raw_name or "Survivor"}
+
+        # Build list of placement targets: either all 12 Contagion jobs OR active party tokens
+        targets = []
+        if mode == "party" and party_tokens:
+            for tok in party_tokens:
+                prof = tok.profile if isinstance(tok.profile, dict) else {}
+                sh = prof.get("sheet") if isinstance(prof.get("sheet"), dict) else {}
+                jname = str(sh.get("job") or prof.get("name") or "")
+                jobj = _resolve_job(jname)
+                tier = max(1, min(4, int(sh.get("starting_tier", 2) or 2)))
+                targets.append({"job_obj": jobj, "token": tok, "tier": tier})
+        else:
+            for jobj in jobs:
+                targets.append({"job_obj": jobj, "token": None, "tier": None})
+
+        # Remove previous 'Start:' pins & clear old GM building highlights if requested
+        if clear_old:
+            old_pins = []
+            for it in scene.items():
+                if isinstance(it, PinItem) and str(it.title).startswith(START_ZONE_PIN_PREFIX):
+                    old_pins.append(it)
+                elif isinstance(it, BuildingItem) and getattr(it, "start_zone_job", ""):
+                    it.prepareGeometryChange()
+                    it.start_zone_job = ""
+                    it.start_zone_color = ""
+                    it.setZValue(2)
+                    it.update()
+            if old_pins:
+                if push_undo:
+                    self.main.undo.push(RemoveCommand(scene, old_pins))
+                else:
+                    for op in old_pins:
+                        if op.scene() is scene:
+                            scene.removeItem(op)
+
+        # Gather existing buildings cleanly inside this Starting Town's main district
+        qrect = QRectF(center_u.x() - radius_u * 1.15, center_u.y() - radius_u * 1.15, radius_u * 2.3, radius_u * 2.3)
+        town_buildings = [
+            it for it in scene.items(qrect)
+            if isinstance(it, BuildingItem) and (getattr(it, "floor", "1F") or "1F") == flr
+        ]
+        used_bld_ids = set()
+        new_items = []
+        extra_rects = []
+        job_to_building = {}
+        summary_rows = []
+
+        for tgt in targets:
+            jobj = tgt["job_obj"]
+            jname = str(jobj.get("name") or "Survivor")
+            tok = tgt["token"]
+            tier = tgt["tier"]
+
+            kws, fallback_spec, pin_col, prefer_edge = JOB_START_ZONE_SPECS.get(
+                jname,
+                (("house", "shop"), ("shop", jname[:18], "commercial", 45.0, 35.0), "#38bdf8", False),
+            )
+
+            # Reuse already-matched building for same job if multiple party members share a job, else find best unused match
+            matched_b = None
+            if tok is not None and jname in job_to_building:
+                matched_b = job_to_building[jname]
+            else:
+                best_score = -1
+                for b in town_buildings:
+                    if id(b) in used_bld_ids:
+                        continue
+                    blbl = str(getattr(b, "label", "") or "").lower()
+                    bknd = str(getattr(b, "kind", "") or "").lower()
+                    bzn = str(getattr(b, "zone", "") or "").lower()
+                    score = -1
+                    for rank, kw in enumerate(kws):
+                        if kw == blbl or kw == bknd:
+                            score = max(score, 100 - rank * 10)
+                        elif kw in blbl or kw in bknd or kw == bzn:
+                            score = max(score, 70 - rank * 10)
+                    if score > best_score:
+                        best_score = score
+                        matched_b = b
+
+            if matched_b is None:
+                # Stamp the missing starting facility cleanly on an open lot inside/around this town!
+                fk, flbl, fzone, fw_ft, fh_ft = fallback_spec
+                w_u, h_u = fw_ft * UNITS_PER_FT, fh_ft * UNITS_PER_FT
+                pos = self._find_open_lot(center_u, radius_u, w_u, h_u, prefer_edge, extra_rects)
+                nb = BuildingItem(fk, w_u, h_u, label=flbl, zone=fzone)
+                nb.floor = flr
+                nb.setPos(pos)
+                new_items.append(nb)
+                town_buildings.append(nb)
+                extra_rects.append(QRectF(pos.x(), pos.y(), w_u, h_u))
+                matched_b = nb
+                placed_tag = "new building"
+            else:
+                placed_tag = "matched"
+
+            used_bld_ids.add(id(matched_b))
+            job_to_building[jname] = matched_b
+            bc = matched_b.sceneBoundingRect().center()
+            b_name = matched_b.label or matched_b.kind
+            short_job = jname.split("/")[0].strip()
+
+            # Apply GM-only glowing roof highlight + job badge on the building itself (only in Starting Town)
+            matched_b.prepareGeometryChange()
+            matched_b.start_zone_job = f"{tok.name} ({short_job})" if tok is not None else short_job
+            matched_b.start_zone_color = pin_col
+            matched_b.setZValue(3.5)
+            matched_b.update()
+
+            locs = jobj.get("tier_locations") or []
+            tgear = jobj.get("tier_gear") or []
+            tier_names = ("Tier 1 Poor", "Tier 2 Standard", "Tier 3 Prepared", "Tier 4 Specialist")
+            if tok is not None and tier is not None:
+                ti = max(0, min(3, tier - 1))
+                loc_str = locs[ti] if ti < len(locs) else b_name
+                gear_str = ", ".join(tgear[ti]) if ti < len(tgear) else ""
+                pin_title = f"{START_ZONE_PIN_PREFIX} {tok.name} — {loc_str}"
+                pin_notes = (
+                    f"Town: {town_name}\n"
+                    f"Player: {tok.name} ({jname} · {tier_names[ti]})\n"
+                    f"Facility: {b_name}\n"
+                    f"Starting Location: {loc_str}\n"
+                    f"Starter Gear: {gear_str}\n"
+                    f"Job Perk: {jobj.get('bonus', '')}"
+                )
+            else:
+                pin_title = f"{START_ZONE_PIN_PREFIX} {short_job} ({b_name})"
+                lines = [f"Town: {town_name} | Facility: {b_name}", f"Job: {jname}", f"Perk: {jobj.get('bonus', '')}", ""]
+                for ti, tlbl in enumerate(tier_names):
+                    ltxt = locs[ti] if ti < len(locs) else b_name
+                    gtxt = ", ".join(tgear[ti]) if ti < len(tgear) else ""
+                    lines.append(f"{tlbl}: {ltxt} — {gtxt}")
+                pin_notes = "\n".join(lines)
+
+            pin = PinItem(
+                title=pin_title,
+                notes=pin_notes,
+                category="Quest / Objective",
+                color=pin_col,
+                visible_to_players=visible_to_players,
+                floor=flr,
+            )
+            pin.setPos(bc)
+            new_items.append(pin)
+            summary_rows.append(f"<b>{_html.escape(pin_title)}</b> &rarr; {_html.escape(b_name)} <i>({placed_tag})</i>")
+
+        if new_items:
+            if push_undo:
+                self.main.undo.push(AddCommand(scene, new_items, f"Place Starting Zones in {town_name}"))
+            else:
+                for it in new_items:
+                    if it.scene() is None:
+                        scene.addItem(it)
+
+        # Optionally move active party tokens to their matched job starting zones
+        moves = []
+        if move_party and party_tokens:
+            for idx_p, tok in enumerate(party_tokens):
+                prof = tok.profile if isinstance(tok.profile, dict) else {}
+                sh = prof.get("sheet") if isinstance(prof.get("sheet"), dict) else {}
+                jname = str(sh.get("job") or prof.get("name") or "")
+                resolved_name = str(_resolve_job(jname).get("name") or jname)
+                b = job_to_building.get(resolved_name) or job_to_building.get(jname)
+                if b is None and job_to_building:
+                    b = list(job_to_building.values())[idx_p % len(job_to_building)]
+                if b is not None:
+                    br = b.sceneBoundingRect()
+                    d_u = tok.size * CELL
+                    # Place token cleanly just outside the building's front doorway
+                    dest = QPointF(
+                        round((br.center().x() - d_u * 0.5) / CELL) * CELL,
+                        round((br.bottom() + CELL * 0.5) / CELL) * CELL,
+                    )
+                    if dest != tok.pos():
+                        moves.append((tok, QPointF(tok.pos()), dest))
+            if moves:
+                self.main.undo.push(MoveCommand(moves))
+
+        # Refresh Pin Journal, vision, and optionally center DM camera on the starting town
+        if hasattr(self.main, "pin_journal_dock"):
+            self.main.pin_journal_dock.refresh_pins()
+        self.main.schedule_vision()
+        if center_camera:
+            if settlement is not None and hasattr(self.main, "go_to_settlement"):
+                self.main.go_to_settlement(settlement)
+            else:
+                self.main.view.centerOn(center_u)
+        self.main.refresh_views()
+
+        vis_tag = "visible to players" if visible_to_players else "GM-only highlight"
+        html_out = (
+            f"<div style='margin:3px 0;'>"
+            f"<b style='color:#facc15;'>★ Starting Town Designated — {_html.escape(town_name)}</b> "
+            f"<span style='color:#94a3b8;'>({len(summary_rows)} zones · {vis_tag})</span><br>"
+            + "<br>".join(summary_rows)
+            + "</div>"
+        )
+        self._emit_result(html_out, f"Starting Town: {town_name} ({len(summary_rows)} zones · {vis_tag}).")
+        return len(summary_rows)

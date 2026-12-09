@@ -79,7 +79,7 @@ def check_action_allowed(session: ClientSession, action: str, payload: dict) -> 
         return "Not authenticated."
     if action == "ping":
         return None if session.can_ping else "Pinging is disabled for your session."
-    if action == "roll_dice":
+    if action in ("roll_dice", "roll_contagion_damage"):
         return None if session.can_roll_dice else "Dice rolling is disabled for your session."
     if action == "toggle_door":
         return None if session.can_toggle_doors else "Door interaction is disabled by the GM."

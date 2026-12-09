@@ -300,6 +300,10 @@ class PinItem(QGraphicsItem):
         on_tv = widget is not None and widget.property("player_view")
         if on_tv and not self.visible_to_players:
             return
+        # Tuck clustered 'Start:' pins away at macro state/county zoom (world map shows the Starting Town beacon instead)
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        if cur_z < 0.015 and str(self.title).startswith("Start:"):
+            return
         p.setRenderHint(QPainter.Antialiasing)
 
         # Teardrop pin anchored at (0, 0)

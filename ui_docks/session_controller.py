@@ -1,5 +1,6 @@
 import math
 import random
+import threading
 import time
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
 from PySide6.QtGui import QGuiApplication
@@ -43,6 +44,71 @@ class SessionControllerMixin:
         self._mirror_sync_timer.setSingleShot(True)
         self._mirror_sync_timer.setInterval(16)
         self._mirror_sync_timer.timeout.connect(lambda: self.sync_player_view(fast=True))
+
+        # Background chunk planner (Method 2) + deferred vision flag (Method 3)
+        self._chunk_lock = threading.Lock()
+        self._chunk_cv = threading.Condition(self._chunk_lock)
+        self._chunk_gen = 0
+        self._chunk_world = None
+        self._chunk_queue = []        # ordered [(cx, cy)] prioritized center-outward
+        self._chunk_active_key = None # currently planning key on worker thread
+        self._chunk_ready = {}        # {(cx, cy): specs} ready for instant main-thread instantiate()
+        self._town_stream_keys = []   # remaining full-town chunks streaming outward from center
+        self._town_stream_name = ""
+        self._town_stream_total = 0
+        self._town_stream_done = 0
+        self._streamed_town_uids = set()
+        self._last_stream_status_t = 0.0
+        self._vision_dirty_from_stream = False
+        self._chunk_worker = threading.Thread(
+            target=self._chunk_worker_loop, name="InfinityGrid-ChunkPlanner", daemon=True
+        )
+        self._chunk_worker.start()
+
+    def _reset_chunk_streamer(self):
+        """Invalidate any in-flight or prefetched chunks when switching/resetting worlds."""
+        if not hasattr(self, "_chunk_lock"):
+            return
+        with self._chunk_lock:
+            self._chunk_gen += 1
+            self._chunk_world = None
+            self._chunk_queue.clear()
+            self._chunk_ready.clear()
+            self._chunk_active_key = None
+        self._town_stream_keys = []
+        self._town_stream_name = ""
+        self._town_stream_total = 0
+        self._town_stream_done = 0
+        self._streamed_town_uids = set()
+        self._vision_dirty_from_stream = False
+
+    def _chunk_worker_loop(self):
+        """Dedicated background thread that runs pure-Python worldgen.plan_chunk() off the GUI thread."""
+        while True:
+            with self._chunk_cv:
+                while not self._chunk_queue or self._chunk_world is None:
+                    self._chunk_cv.wait()
+                key = self._chunk_queue.pop(0)
+                gen = self._chunk_gen
+                w = self._chunk_world
+                if key in self._chunk_ready:
+                    continue
+                self._chunk_active_key = key
+
+            specs = None
+            try:
+                specs = w.plan_chunk(key[0], key[1])
+            except Exception:
+                specs = None
+
+            with self._chunk_lock:
+                self._chunk_active_key = None
+                if specs is not None and gen == self._chunk_gen and w is self._chunk_world:
+                    # Keep prefetch buffer large enough for a full town (~650 chunks) while capping RAM
+                    if len(self._chunk_ready) >= 650:
+                        for old_k in list(self._chunk_ready.keys())[:100]:
+                            self._chunk_ready.pop(old_k, None)
+                    self._chunk_ready[key] = specs
         self.scene.changed.connect(self.schedule_vision)
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.ready = True
@@ -525,6 +591,7 @@ class SessionControllerMixin:
 
     # ---- the generated state
     def clear_world_caches(self):
+        self._reset_chunk_streamer()
         self.view._world_cache = None
         self.view._cutout_cache = None
         self.view._contour_cache = None
@@ -552,6 +619,25 @@ class SessionControllerMixin:
         Atlas.current, Atlas.warned = world, False
         _QPATHS.clear()
         self.clear_world_caches()
+        start_town = None
+        is_contagion_world = (
+            str(opts.get("genre", "")).strip().lower() == "contagion"
+            or "contagion" in str(getattr(self.ruleset_manager, "active_ruleset_name", "") or "").lower()
+        )
+        if is_contagion_world and hasattr(world, "get_starting_town") and hasattr(self, "contagion_gm_dock"):
+            start_town = world.get_starting_town()
+            if start_town is not None:
+                self.contagion_gm_dock.place_starting_zones_in_town(
+                    settlement=start_town,
+                    mode="all12",
+                    visible_to_players=False,
+                    move_party=False,
+                    clear_old=True,
+                    push_undo=False,
+                    center_camera=False,
+                )
+                # Stream the rest of the entire Starting Town cleanly in the background
+                self.queue_full_town_stream(start_town)
         self.undo.setClean()
         self.update_title()
         k = UNITS_PER_FT
@@ -559,9 +645,10 @@ class SessionControllerMixin:
         self.view.refresh_level()
         st = world.stats()
         county_str = f"{st['counties']} counties, " if "counties" in st else ""
+        start_str = f" · ★ Starting Town: {start_town.name} (12 zones highlighted for GM)" if start_town is not None else ""
         self.statusBar().showMessage(
             f"Generated {opts['genre']} world ({opts.get('width_mi', 120)}x{opts.get('height_mi', 80)} mi): "
-            f"{county_str}{st['cities']} cities, {st['towns']} towns, {st['highways']} routes."
+            f"{county_str}{st['cities']} cities, {st['towns']} towns, {st['highways']} routes{start_str}."
         )
         self.refresh_views()
 
@@ -600,8 +687,19 @@ class SessionControllerMixin:
             menu.addAction("(generate a world first)").setEnabled(False)
             return
         style_labels = getattr(worldgen, "COUNTY_STYLE_LABELS", {}).get(getattr(w, "genre", "Contagion"), {})
+        start_town = w.get_starting_town() if hasattr(w, "get_starting_town") else None
+        if start_town is not None:
+            diam_mi = (start_town.radius * 2.0) / 5280.0
+            c_name = getattr(start_town, "county_name", "")
+            s_lbl = style_labels.get(getattr(start_town, "style", ""), getattr(start_town, "style", ""))
+            meta = f"STARTING TOWN · {c_name} · {s_lbl} · {diam_mi:.1f} mi" if c_name else f"STARTING TOWN · {diam_mi:.1f} mi"
+            act = menu.addAction(f"★ {start_town.name}  ({meta})")
+            act.triggered.connect(lambda _=False, s2=start_town: self.go_to_settlement(s2))
+            menu.addSeparator()
         places = sorted(w.cities, key=lambda s: -s.radius) + sorted(w.towns, key=lambda s: -s.radius)[:30]
         for st in places:
+            if start_town is not None and st.name == start_town.name:
+                continue
             diam_mi = (st.radius * 2.0) / 5280.0
             c_name = getattr(st, "county_name", "")
             s_lbl = style_labels.get(getattr(st, "style", ""), getattr(st, "style", ""))
@@ -611,12 +709,134 @@ class SessionControllerMixin:
             act = menu.addAction(f"{st.name}  ({meta})")
             act.triggered.connect(lambda _=False, s2=st: self.go_to_settlement(s2))
 
+    def preload_town_core(self, st, max_radius_ft: float = 650.0, show_wait_cursor: bool = False) -> int:
+        """Cohesively load a town/district core in one clean batch so jumping to a town never checkerboards."""
+        w = Atlas.current
+        if st is None or w is None or not hasattr(w, "plan_chunk"):
+            return 0
+        done = getattr(w, "done", None)
+        if done is None:
+            done = set()
+            setattr(w, "done", done)
+        bx0, by0, bx1, by1 = st.bbox()
+        r_cap = max(350.0, float(max_radius_ft))
+        bx0 = max(bx0, st.x - r_cap)
+        bx1 = min(bx1, st.x + r_cap)
+        by0 = max(by0, st.y - r_cap)
+        by1 = min(by1, st.y + r_cap)
+        ch = float(getattr(w, "CHUNK_FT", 250))
+
+        todo = []
+        for cx in range(math.floor(bx0 / ch), math.floor(bx1 / ch) + 1):
+            for cy in range(math.floor(by0 / ch), math.floor(by1 / ch) + 1):
+                key = (cx, cy)
+                if key not in done:
+                    todo.append(key)
+        if not todo:
+            return 0
+
+        # Prioritize from town center outward
+        ccx, ccy = st.x / ch, st.y / ch
+        todo.sort(key=lambda key: (key[0] + 0.5 - ccx) ** 2 + (key[1] + 0.5 - ccy) ** 2)
+
+        if show_wait_cursor:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+        numbers = {}
+        loaded = 0
+        self._batch_adding = True
+        try:
+            for key in todo:
+                specs = None
+                if hasattr(self, "_chunk_lock"):
+                    with self._chunk_lock:
+                        specs = self._chunk_ready.pop(key, None)
+                if specs is None:
+                    specs = w.plan_chunk(key[0], key[1])
+                self.instantiate(specs, numbers)
+                done.add(key)
+                loaded += 1
+        finally:
+            self._batch_adding = False
+            if show_wait_cursor:
+                QApplication.restoreOverrideCursor()
+
+        if loaded:
+            if Floors.active != "1F" and hasattr(self, "apply_floor_visibility"):
+                self.apply_floor_visibility()
+            self._vision_dirty_from_stream = False
+            self.schedule_vision()
+        return loaded
+
+    def queue_full_town_stream(self, st) -> int:
+        """Queue ALL remaining chunks of a town/village (or generous 2000ft city core) to stream in the background."""
+        w = Atlas.current
+        if st is None or w is None or not hasattr(w, "plan_chunk"):
+            return 0
+        if getattr(st, "kind", "") == "farm":
+            return 0
+        done = getattr(w, "done", None)
+        if done is None:
+            done = set()
+            setattr(w, "done", done)
+        ch = float(getattr(w, "CHUNK_FT", 250))
+        # Towns & villages load 100% edge-to-edge; giant metro cities stream a generous 2000ft district core
+        raw_r = float(getattr(st, "radius", 800.0) or 800.0)
+        stream_r = (raw_r * 1.14) if st.kind in ("town", "village") else min(raw_r * 1.05, 2000.0)
+        bx0, by0 = st.x - stream_r, st.y - stream_r
+        bx1, by1 = st.x + stream_r, st.y + stream_r
+        r_lim_sq = (stream_r + ch * 0.72) ** 2
+
+        existing = set(self._town_stream_keys)
+        new_keys = []
+        for cx in range(math.floor(bx0 / ch), math.floor(bx1 / ch) + 1):
+            ccx = (cx + 0.5) * ch
+            dx2 = (ccx - st.x) ** 2
+            for cy in range(math.floor(by0 / ch), math.floor(by1 / ch) + 1):
+                ccy = (cy + 0.5) * ch
+                if dx2 + (ccy - st.y) ** 2 > r_lim_sq:
+                    continue
+                key = (cx, cy)
+                if key not in done and key not in existing:
+                    new_keys.append(key)
+
+        uid = getattr(st, "uid", id(st))
+        self._streamed_town_uids.add(uid)
+        if not new_keys:
+            return 0
+
+        # Spiral cleanly outward from town center so downtown -> midtown -> outskirts fill smoothly
+        tcx, tcy = st.x / ch, st.y / ch
+        new_keys.sort(key=lambda key: (key[0] + 0.5 - tcx) ** 2 + (key[1] + 0.5 - tcy) ** 2)
+        self._town_stream_keys = new_keys + self._town_stream_keys
+        self._town_stream_name = getattr(st, "name", "Town")
+        self._town_stream_total = len(self._town_stream_keys)
+        self._town_stream_done = 0
+
+        # Immediately wake the background chunk planner thread
+        with self._chunk_cv:
+            self._chunk_world = w
+            active = self._chunk_active_key
+            q_set = set(self._chunk_queue)
+            for key in new_keys:
+                if key not in self._chunk_ready and key != active and key not in q_set:
+                    self._chunk_queue.append(key)
+                    q_set.add(key)
+            if self._chunk_queue:
+                self._chunk_cv.notify()
+
+        self.schedule_detail()
+        return len(new_keys)
+
     def go_to_settlement(self, st):
+        # Load the immediate center synchronously so frame 1 is full, then stream the ENTIRE rest of the town!
+        self.preload_town_core(st, max_radius_ft=700.0, show_wait_cursor=True)
         self.view.set_zoom(JUMP_PX / (20 * UNITS_PER_FT))
         self.view.centerOn(st.x * UNITS_PER_FT, st.y * UNITS_PER_FT)
+        self.queue_full_town_stream(st)
 
     def schedule_detail(self):
         if Atlas.current is not None and hasattr(self, "detail_timer") and not self.detail_timer.isActive():
+            self.detail_timer.setInterval(16)
             self.detail_timer.start()
 
     def run_detail(self):
@@ -627,54 +847,158 @@ class SessionControllerMixin:
         if done is None:
             done = set()
             setattr(w, "done", done)
+        ch = getattr(worldgen, "CHUNK_FT", 250)
+        k = UNITS_PER_FT
+
+        # Auto-trigger full-town streaming when the DM zooms into town-overview scale (even below DETAIL_ZOOM!)
+        TOWN_STREAM_ZOOM = 0.032
+        if Zoom.dm >= TOWN_STREAM_ZOOM and hasattr(w, "settlements_in_rect"):
+            vr = self.view_rect()
+            for st in w.settlements_in_rect(vr.left() / k, vr.top() / k, vr.right() / k, vr.bottom() / k):
+                if getattr(st, "kind", "") in ("town", "village"):
+                    uid = getattr(st, "uid", id(st))
+                    if uid not in self._streamed_town_uids:
+                        self.queue_full_town_stream(st)
+
         rects = []
         if Zoom.dm >= DETAIL_ZOOM:
             rects.append(self.view_rect())
         if self.player_win is not None and Zoom.tv >= DETAIL_ZOOM:
             pv = self.player_win.view
             rects.append(pv.mapToScene(pv.viewport().rect()).boundingRect())
-        if not rects:
+
+        # Clean already-done keys from any active full-town stream
+        if self._town_stream_keys:
+            self._town_stream_keys = [key for key in self._town_stream_keys if key not in done]
+
+        if not rects and not self._town_stream_keys:
             return
-        ch = getattr(worldgen, "CHUNK_FT", 250)
-        k = UNITS_PER_FT
-        todo_set = set()
-        todo = []
+
+        vis_set = set()
+        vis_todo = []
+        halo_set = set()
+        halo_todo = []
         centers = [(r.center().x() / k / ch, r.center().y() / k / ch) for r in rects]
+
         for r in rects:
-            for cx in range(math.floor(r.left() / k / ch), math.floor(r.right() / k / ch) + 1):
-                for cy in range(math.floor(r.top() / k / ch), math.floor(r.bottom() / k / ch) + 1):
+            cx0 = math.floor(r.left() / k / ch)
+            cx1 = math.floor(r.right() / k / ch)
+            cy0 = math.floor(r.top() / k / ch)
+            cy1 = math.floor(r.bottom() / k / ch)
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
                     key = (cx, cy)
-                    if key not in done and key not in todo_set:
-                        todo_set.add(key)
-                        todo.append(key)
-        if not todo:
-            return
+                    if key not in done and key not in vis_set:
+                        vis_set.add(key)
+                        vis_todo.append(key)
+            # 1-chunk prefetch halo around viewport so panning hits pre-planned chunks immediately
+            for cx in range(cx0 - 1, cx1 + 2):
+                for cy in range(cy0 - 1, cy1 + 2):
+                    key = (cx, cy)
+                    if key not in done and key not in vis_set and key not in halo_set:
+                        halo_set.add(key)
+                        halo_todo.append(key)
 
-        # Prioritize chunks nearest the center of what DM / Players are looking at!
-        todo.sort(key=lambda key: min((key[0] + 0.5 - ccx) ** 2 + (key[1] + 0.5 - ccy) ** 2 for ccx, ccy in centers))
+        if centers:
+            vis_todo.sort(key=lambda key: min((key[0] + 0.5 - ccx) ** 2 + (key[1] + 0.5 - ccy) ** 2 for ccx, ccy in centers))
+            halo_todo.sort(key=lambda key: min((key[0] + 0.5 - ccx) ** 2 + (key[1] + 0.5 - ccy) ** 2 for ccx, ccy in centers))
 
-        # Frame-budgeted streaming (<= 16 ms per tick) so zooming/panning never hitches even on low-end devices!
+        # Combine visible chunks first, then full-town background stream chunks (both get instantiated cleanly!)
+        inst_targets = list(vis_todo)
+        inst_set = set(vis_set)
+        for key in self._town_stream_keys:
+            if key not in done and key not in inst_set:
+                inst_targets.append(key)
+                inst_set.add(key)
+
+        # Step A: Instantiate ready visible + full-town chunks within a smooth 14ms UI frame budget
         numbers = {}
         t_start = time.perf_counter()
         loaded = 0
-        self._batch_adding = True
-        try:
-            for key in todo:
-                self.instantiate(w.plan_chunk(*key), numbers)
-                done.add(key)
-                loaded += 1
-                if loaded >= 12 or (time.perf_counter() - t_start) >= 0.016:
-                    break
-        finally:
-            self._batch_adding = False
+        still_waiting = []
+        ready_batch = []
+        with self._chunk_lock:
+            for key in inst_targets:
+                sp = self._chunk_ready.pop(key, None)
+                if sp is not None:
+                    ready_batch.append((key, sp))
+                else:
+                    still_waiting.append(key)
 
-        if loaded:
-            if Floors.active != "1F" and hasattr(self, "apply_floor_visibility"):
-                self.apply_floor_visibility()
-            self.schedule_vision()
-        if loaded < len(todo):
-            self.detail_timer.start(24)
+        if ready_batch:
+            self._batch_adding = True
+            try:
+                idx = 0
+                while idx < len(ready_batch):
+                    key, specs = ready_batch[idx]
+                    self.instantiate(specs, numbers)
+                    done.add(key)
+                    loaded += 1
+                    idx += 1
+                    if loaded >= 48 or (time.perf_counter() - t_start) >= 0.014:
+                        break
+                # Put any uninstantiated ready chunks back so the next 16ms tick picks them up immediately
+                if idx < len(ready_batch):
+                    with self._chunk_lock:
+                        for key, specs in ready_batch[idx:]:
+                            self._chunk_ready[key] = specs
+                            still_waiting.insert(0, key)
+            finally:
+                self._batch_adding = False
+            if loaded:
+                self._vision_dirty_from_stream = True
+                if self._town_stream_keys:
+                    prev_len = len(self._town_stream_keys)
+                    self._town_stream_keys = [key for key in self._town_stream_keys if key not in done]
+                    self._town_stream_done += max(0, prev_len - len(self._town_stream_keys))
+
+        # Step B: Only push new/changed keys to the background worker (avoid rebuilding queue every 16ms!)
+        with self._chunk_cv:
+            self._chunk_world = w
+            active = self._chunk_active_key
+            cur_q_set = set(self._chunk_queue)
+            # Prioritize any newly-visible chunks at the front; only append missing town/halo keys
+            missing_vis = [k2 for k2 in vis_todo if k2 not in done and k2 not in self._chunk_ready and k2 != active and k2 not in cur_q_set]
+            missing_bg = [
+                k2 for k2 in (still_waiting if vis_todo else self._town_stream_keys)
+                if k2 not in done and k2 not in self._chunk_ready and k2 != active and k2 not in cur_q_set
+            ]
+            missing_halo = [k2 for k2 in halo_todo if k2 not in done and k2 not in self._chunk_ready and k2 != active and k2 not in cur_q_set]
+            if missing_vis or missing_bg or missing_halo:
+                if missing_vis:
+                    vis_s = set(missing_vis)
+                    self._chunk_queue = missing_vis + [k2 for k2 in self._chunk_queue if k2 not in vis_s]
+                    cur_q_set.update(missing_vis)
+                for k2 in missing_bg:
+                    if k2 not in cur_q_set:
+                        self._chunk_queue.append(k2)
+                        cur_q_set.add(k2)
+                for k2 in missing_halo:
+                    if k2 not in cur_q_set:
+                        self._chunk_queue.append(k2)
+                        cur_q_set.add(k2)
+                self._chunk_cv.notify()
+
+        # Step C: Keep draining until visible + full-town stream completes, then run deferred vision ONCE
+        if still_waiting:
+            if self._town_stream_name and self._town_stream_total > 0 and loaded:
+                now_t = time.monotonic()
+                if (now_t - self._last_stream_status_t) >= 0.25:
+                    self._last_stream_status_t = now_t
+                    pct = min(99, int(100 * self._town_stream_done / max(1, self._town_stream_total)))
+                    self.statusBar().showMessage(f"Streaming {self._town_stream_name}... {pct}%")
+            self.detail_timer.start(16)
         else:
+            if self._town_stream_name and self._town_stream_total > 0:
+                self.statusBar().showMessage(f"{self._town_stream_name} fully loaded!")
+                self._town_stream_name = ""
+                self._town_stream_total = 0
+                self._town_stream_done = 0
+            if self._vision_dirty_from_stream:
+                self._vision_dirty_from_stream = False
+                if Floors.active != "1F" and hasattr(self, "apply_floor_visibility"):
+                    self.apply_floor_visibility()
+                self.schedule_vision()
             self.detail_timer.setInterval(120)
 
     def instantiate(self, specs, numbers):

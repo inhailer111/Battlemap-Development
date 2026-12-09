@@ -4,9 +4,12 @@ Extracts a clean, player-safe JSON snapshot (strictly filtering out fog-hidden e
 DM-only pins, and inactive floors) including terrain/rivers, AoE templates, player character
 sheets, ruleset quick reference, and live Isometric 2.5D Encounter terrain when active.
 """
+import html as _html
 import json
+import re
 from typing import Any, Dict, List
 
+from core.clock_dice import CONTAGION_WEAPON_CLASSES
 from core.config import CELL, UNITS_PER_FT, Floors, STATUS_COLORS, TERRAIN
 from core.math_utils import Snap
 from map_canvas.canvas_items import (
@@ -43,11 +46,24 @@ def compute_state_fingerprint(main_window) -> tuple:
     for it in scene.items():
         if isinstance(it, TokenItem) and (getattr(it, "floor", "1F") or "1F") == flr:
             p = it.pos()
+            sh = it.profile.get("sheet") if isinstance(it.profile, dict) and isinstance(it.profile.get("sheet"), dict) else None
+            sh_sig = None
+            if it.player and sh is not None:
+                sh_sig = (
+                    sh.get("hp_cur"), sh.get("wound_state"), sh.get("infection"),
+                    sh.get("exhaustion"), sh.get("stress"), tuple(sh.get("ailments") or ()),
+                    sh.get("job"), sh.get("primary_weapon"), sh.get("primary_class"), sh.get("primary_mod"),
+                    sh.get("sidearm_weapon"), sh.get("sidearm_class"), sh.get("sidearm_mod"),
+                    sh.get("armor"), tuple((sh.get("stats") or {}).items()),
+                    tuple((sh.get("ammo") or {}).items()),
+                    len((sh.get("grid") or {}).get("items") or ()),
+                    len((sh.get("backpack") or {}).get("items") or ()),
+                )
             dyn_sig.append((
                 id(it), round(p.x(), 1), round(p.y(), 1),
                 round(float(getattr(it, "facing", 0.0) or 0.0), 1),
                 round(float(getattr(it, "altitude_ft", 0.0) or 0.0), 1),
-                tuple(it.statuses),
+                tuple(it.statuses), sh_sig,
             ))
         elif isinstance(it, DoorWallItem) and (getattr(it, "floor", "1F") or "1F") == flr:
             dyn_sig.append((id(it), bool(getattr(it, "is_open", False)), int(getattr(it, "hp_cur", 0) or 0)))
@@ -89,10 +105,12 @@ def _path_to_polys(path) -> List[List[List[float]]]:
 
 
 def _extract_token_sheet(tok: TokenItem) -> Dict[str, Any]:
-    """Extract a clean, ruleset-agnostic character sheet summary for remote browser display."""
+    """Extract a clean, ruleset-agnostic character sheet summary (with full Contagion support) for remote browsers."""
     prof = tok.profile if isinstance(tok.profile, dict) else {}
     sheet = prof.get("sheet") if isinstance(prof.get("sheet"), dict) else {}
-    # Gather stats / vitals / macros safely across Contagion, OPR, PF2e, BRP, and generic sheets
+    layout = str(sheet.get("_layout") or "").lower()
+    is_contagion = (layout == "contagion") or ("contagion" in str(tok.ruleset or "").lower())
+
     vitals = {}
     for k in ("hp_cur", "hp_max", "ac", "defense", "quality", "infection", "exhaustion", "stress", "sanity", "mp_cur", "mp_max"):
         if k in sheet and sheet[k] is not None:
@@ -101,7 +119,126 @@ def _extract_token_sheet(tok: TokenItem) -> Dict[str, Any]:
             vitals[k] = prof[k]
 
     stats = []
-    if isinstance(sheet.get("stats"), dict):
+    stat_rolls = []
+    contagion_weapons = []
+    ailments = []
+    ammo = {}
+    inventory = []
+    job = ""
+    job_perk = ""
+    wound_state = ""
+    armor = ""
+    move_sq = None
+
+    if is_contagion:
+        st_map = sheet.get("stats") if isinstance(sheet.get("stats"), dict) else {}
+        br = int(st_map.get("brawn", 1) or 0)
+        ag = int(st_map.get("agility", 1) or 0)
+        wt = int(st_map.get("wits", 1) or 0)
+        gr = int(st_map.get("grit", 1) or 0)
+        inf = int(sheet.get("infection", 0) or 0)
+        exh = int(sheet.get("exhaustion", 0) or 0)
+        stress = int(sheet.get("stress", 0) or 0)
+        wound_state = str(sheet.get("wound_state") or "Healthy")
+        ailments = [str(a) for a in (sheet.get("ailments") or [])]
+        ail_set = set(ailments)
+
+        base_hp = max(1, 10 + 2 * br - (3 if "Poisoned" in ail_set else 0))
+        hp_max = max(1, base_hp // 2) if exh >= 3 else base_hp
+        vitals["hp_cur"] = int(sheet.get("hp_cur", hp_max) if sheet.get("hp_cur") is not None else hp_max)
+        vitals["hp_max"] = hp_max
+        vitals["infection"] = inf
+        vitals["exhaustion"] = exh
+        vitals["stress"] = stress
+
+        if "Grappled" in ail_set:
+            move_sq = 0
+        else:
+            mv = 2 if "Broken Leg" in ail_set else (5 + ag // 2)
+            if wound_state == "Wounded (-2)":
+                mv -= 1
+            if exh >= 2:
+                mv -= 1
+            if inf >= 5:
+                mv = max(1, mv // 2)
+            move_sq = max(1, mv)
+
+        job = str(sheet.get("job") or prof.get("name") or "")
+        job_perk = str(sheet.get("job_perk") or prof.get("bonus") or "")
+        armor = str(sheet.get("armor") or "")
+
+        for skey, slbl, sval in (("brawn", "Brawn", br), ("agility", "Agility", ag), ("wits", "Wits", wt), ("grit", "Grit", gr)):
+            pen = 0
+            if wound_state == "Wounded (-2)" and skey in ("brawn", "agility"):
+                pen -= 2
+            if exh >= 1 and skey in ("agility", "wits"):
+                pen -= 1
+            if inf in (3, 4) and skey in ("brawn", "agility"):
+                pen -= 1
+            tot = sval + pen
+            formula = f"1d20{tot:+d}" if tot != 0 else "1d20"
+            stats.append({"label": slbl, "val": f"{sval:+d}"})
+            stat_rolls.append({
+                "label": slbl,
+                "val": f"{sval:+d}",
+                "formula": formula,
+                "roll_label": f"{slbl}" + (f" (pen {pen:+d})" if pen else ""),
+            })
+        grit_f = f"1d20{gr:+d}" if gr != 0 else "1d20"
+        stat_rolls.append({
+            "label": "Infection Save",
+            "val": "Grit 11+",
+            "formula": grit_f,
+            "roll_label": "Infection Resist (Grit 11+)",
+        })
+
+        for slot_key, slot_lbl, default_cls in (
+            ("primary", "Primary", "Heavy Melee (2H)"),
+            ("sidearm", "Sidearm", "Pistols / Small Cal"),
+        ):
+            wname = str(sheet.get(f"{slot_key}_weapon") or "").strip()
+            wcls = str(sheet.get(f"{slot_key}_class") or default_cls)
+            wmod = int(sheet.get(f"{slot_key}_mod", 0) or 0)
+            st_name = CONTAGION_WEAPON_CLASSES.get(wcls, {}).get("stat", "Brawn")
+            st_k = st_name.lower()
+            sval = {"brawn": br, "agility": ag, "wits": wt, "grit": gr}.get(st_k, 0)
+            pen = -2 if wound_state == "Wounded (-2)" else 0
+            if st_k == "agility":
+                if exh >= 1:
+                    pen -= 1
+                if inf in (3, 4):
+                    pen -= 2
+                if 4 <= stress <= 6:
+                    pen -= 1
+            elif inf in (3, 4):
+                pen -= 1
+            tot_hit = sval + pen
+            hit_f = f"1d20{tot_hit:+d}" if tot_hit != 0 else "1d20"
+            contagion_weapons.append({
+                "slot": slot_lbl,
+                "name": wname or wcls,
+                "weapon_class": wcls,
+                "stat": st_name,
+                "hit_formula": hit_f,
+                "dmg_mod": wmod,
+            })
+
+        if isinstance(sheet.get("ammo"), dict):
+            ammo = {str(k): int(v or 0) for k, v in sheet["ammo"].items()}
+
+        for container_key in ("grid", "backpack"):
+            cobj = sheet.get(container_key)
+            if isinstance(cobj, dict) and isinstance(cobj.get("items"), list):
+                if container_key == "backpack" and not cobj.get("enabled"):
+                    continue
+                for gi in cobj["items"]:
+                    if isinstance(gi, dict) and gi.get("name"):
+                        inventory.append({
+                            "name": str(gi["name"]),
+                            "size": f"{gi.get('w', 1)}×{gi.get('h', 1)}",
+                            "condition": str(gi.get("condition") or ""),
+                        })
+    elif isinstance(sheet.get("stats"), dict):
         for sk, sv in sheet["stats"].items():
             stats.append({"label": str(sk), "val": str(sv)})
     elif isinstance(sheet.get("attributes"), dict):
@@ -124,8 +261,19 @@ def _extract_token_sheet(tok: TokenItem) -> Dict[str, Any]:
         "initials": tok.initials,
         "color": tok.color.name(),
         "ruleset": tok.ruleset or "",
+        "layout": "contagion" if is_contagion else layout,
+        "job": job,
+        "job_perk": job_perk,
+        "wound_state": wound_state,
+        "armor": armor,
+        "move_sq": move_sq,
+        "ailments": ailments,
         "vitals": vitals,
         "stats": stats[:12],
+        "stat_rolls": stat_rolls[:8],
+        "contagion_weapons": contagion_weapons,
+        "ammo": ammo,
+        "inventory": inventory[:30],
         "macros": macros[:10],
         "statuses": list(tok.statuses),
         "notes": notes,
@@ -466,7 +614,10 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
             "template": template_out,
             "pointer": pointer_out,
         },
-        "rolls": list(main_window.roll_history[-25:]),
+        "rolls": [
+            _html.unescape(re.sub(r"<[^>]+>", "", str(r))).strip()
+            for r in main_window.roll_history[-25:]
+        ],
         "notes": main_window.player_notes,
     }
 

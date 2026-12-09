@@ -3,8 +3,10 @@
 Lives 100% inside multiclient/ so the main desktop application requires zero direct coupling
 to WebSockets, UPnP, relay servers, or remote client protocol logic.
 """
+import html as _html
 import json
 import os
+import re
 from PySide6.QtCore import QObject, QPointF, QTimer, Signal
 from PySide6.QtGui import QColor
 
@@ -218,8 +220,33 @@ class MultiClientBridge(QObject):
                 self.main.execute_dice_roll(
                     formula, label=lbl, player_roller=sess.name, roll_source="Web"
                 )
-                summary = self.main.roll_history[-1] if self.main.roll_history else f"{lbl} rolled {formula}"
-                self.server.broadcast_event({"type": "roll", "summary": str(summary)})
+                raw_sum = self.main.roll_history[-1] if self.main.roll_history else f"{lbl} rolled {formula}"
+                summary = _html.unescape(re.sub(r"<[^>]+>", "", str(raw_sum))).strip()
+                self.server.broadcast_event({"type": "roll", "summary": summary})
+                self.push_state_if_changed(force=True)
+            return
+
+        if action == "roll_contagion_damage":
+            wclass = str(payload.get("weapon_class", "")).strip()[:40]
+            if not wclass:
+                return
+            try:
+                flat_bonus = max(-5, min(10, int(payload.get("flat_bonus", 0) or 0)))
+            except (TypeError, ValueError):
+                flat_bonus = 0
+            extra = str(payload.get("label", "")).strip()[:36]
+            lbl = f"{sess.name} ({extra})" if extra else f"{sess.name} ({wclass})"
+            if hasattr(self.main, "execute_contagion_damage_roll"):
+                self.main.execute_contagion_damage_roll(
+                    wclass,
+                    flat_bonus=flat_bonus,
+                    label=lbl,
+                    player_roller=sess.name,
+                    roll_source="Web",
+                )
+                raw_sum = self.main.roll_history[-1] if self.main.roll_history else f"{lbl} rolled {wclass} DMG"
+                summary = _html.unescape(re.sub(r"<[^>]+>", "", str(raw_sum))).strip()
+                self.server.broadcast_event({"type": "roll", "summary": summary})
                 self.push_state_if_changed(force=True)
             return
 

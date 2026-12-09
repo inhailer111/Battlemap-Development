@@ -33,6 +33,9 @@
   "status_rings": {
     "Infected": "#22c55e",
     "Bleeding": "#ef4444",
+    "Poisoned": "#84cc16",
+    "Broken Limb": "#f59e0b",
+    "Concussed": "#38bdf8",
     "Exhausted": "#eab308",
     "Panicked": "#a855f7",
     "Pinned": "#f97316",
@@ -347,12 +350,16 @@
     {"title": "Crafting & Fortification (d20 + Wits)", "text": "1–5 Ruined · 6–10 Fragile · 11–15 Standard · 16–20 Masterwork. Quick Barricade (1 Action): 5 HP · Plywood (2×4): 8 HP · Reinforced Plating: 15 HP · Metal Sheet (3×4): 18 HP · Quick-Set Concrete (3×3): 30 HP."}
   ],
   "conditions": [
-    {"name": "Grappled", "effect": "Move 0, no 2H ranged; zombie bites next turn (4 DMG + 2 Infection + Grit 11+) unless broken."},
+    {"name": "Bleeding", "effect": "Suffer 1 auto DMG at start of every combat round or after each major task. Treat: Clean Bandage, Tourniquet, or Wits (First Aid 11+)."},
+    {"name": "Poisoned / Sickness", "effect": "Disadvantage on all Brawn & Grit checks; Max HP reduced by 3 until cured. Treat: Charcoal, antibiotics, or 2 full sleep blocks."},
+    {"name": "Broken Limb / Sprain", "effect": "Arm: No 2H weapons or heavy objects. Leg: Base Move drops to 2 sq; no Sprint. Treat: Splint (1 Wood + 1 Fabric + Wits 11+) stabilizes to -1 Move."},
+    {"name": "Concussed / Dazed", "effect": "Acts last in initiative; cannot take reactions or held actions for 2 rounds. Clears after 2 rounds or 10 min rest."},
+    {"name": "Grappled / Pinned", "effect": "Move 0, no 2H ranged; zombie bites next turn (4 DMG + 2 Infection + Grit 11+) unless broken (Brawn/Agility 11+ or ally hit 11+)."},
     {"name": "Wounded (≤50% HP)", "effect": "-2 to Brawn & Agility checks; -1 sq movement."},
     {"name": "Critical (0 HP)", "effect": "Incapacitated, crawl 1 sq/turn; stabilize via Wits (First Aid) within 3 turns or bleed out."},
-    {"name": "Infection (1–6)", "effect": "Grit 11+ when marked (else -1 all stats). 1–2 Exposed · 3–4 Symptomatic (-2 ranged) · 5 Terminal (half move) · 6 TURNED."},
+    {"name": "Infection (1–6)", "effect": "Grit 11+ when marked (else -1 all stats). 1–2 Exposed · 3–4 Symptomatic (-2 ranged, -1 physical) · 5 Terminal (half move) · 6 TURNED."},
     {"name": "Exhaustion (1–4)", "effect": "1: -1 Agi/Wits · 2: -1 sq Move, no Sprint · 3: Disadv all & Max HP halved · 4: Collapse."},
-    {"name": "Stress (0–10)", "effect": "0–3 Stable · 4–6 Shaken (-1 Ranged, no complex craft) · 7–9 Panic · 10 Psych Break (trauma quirk, reset 5)."}
+    {"name": "Stress (0–10)", "effect": "0–3 Stable · 4–6 Shaken (-1 Ranged, no complex craft) · 7–9 Panic (freeze/flee on 1–5) · 10 Psych Break (trauma quirk, reset 5)."}
   ],
   "reference_items": [
     {"name": "Light Melee (1H) / Heavy Melee (2H)", "detail": "1/3/5/8 DMG · 3/5/8/12 DMG"},

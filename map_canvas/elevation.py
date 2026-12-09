@@ -12,6 +12,21 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from core.config import UNITS_PER_FT, Floors
 from core.math_utils import measure_distance_ft
 
+try:
+    from core._fast_kernels import (
+        elev_vnoise as _cy_elev_vnoise,
+        elev_fbm as _cy_elev_fbm,
+        elev_ridged as _cy_elev_ridged,
+        elev_smooth_terrace as _cy_elev_smooth_terrace,
+        settlement_flatten_factor_fast as _cy_settlement_flatten_factor,
+    )
+except ImportError:
+    _cy_elev_vnoise = None
+    _cy_elev_fbm = None
+    _cy_elev_ridged = None
+    _cy_elev_smooth_terrace = None
+    _cy_settlement_flatten_factor = None
+
 
 DEFAULT_BUILDING_HEIGHT_FT = {
     "house": 12.0,
@@ -88,7 +103,7 @@ def _hash2(ix: int, iy: int, seed: int) -> float:
     return n / 4294967296.0
 
 
-def _vnoise(x: float, y: float, seed: int) -> float:
+def _vnoise_py(x: float, y: float, seed: int) -> float:
     ix = math.floor(x)
     iy = math.floor(y)
     fx = x - ix
@@ -102,27 +117,27 @@ def _vnoise(x: float, y: float, seed: int) -> float:
     return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy
 
 
-def _fbm(x: float, y: float, seed: int, octaves: int = 3) -> float:
+def _fbm_py(x: float, y: float, seed: int, octaves: int = 3) -> float:
     val = 0.0
     amp = 0.5
     freq = 1.0
     norm = 0.0
     for i in range(octaves):
-        val += _vnoise(x * freq, y * freq, seed + i * 97) * amp
+        val += _vnoise_py(x * freq, y * freq, seed + i * 97) * amp
         norm += amp
         amp *= 0.5
         freq *= 2.03
     return val / max(norm, 1e-6)
 
 
-def _ridged(x: float, y: float, seed: int, octaves: int = 3) -> float:
+def _ridged_py(x: float, y: float, seed: int, octaves: int = 3) -> float:
     """Ridged multifractal noise for craggy mountain cliffs & escarpments (0..1)."""
     val = 0.0
     amp = 0.55
     freq = 1.0
     norm = 0.0
     for i in range(octaves):
-        n = 1.0 - abs(_vnoise(x * freq, y * freq, seed + 511 + i * 131) * 2.0 - 1.0)
+        n = 1.0 - abs(_vnoise_py(x * freq, y * freq, seed + 511 + i * 131) * 2.0 - 1.0)
         val += (n * n) * amp
         norm += amp
         amp *= 0.48
@@ -130,7 +145,7 @@ def _ridged(x: float, y: float, seed: int, octaves: int = 3) -> float:
     return val / max(norm, 1e-6)
 
 
-def _smooth_terrace(h: float, step: float, sharpness: float) -> float:
+def _smooth_terrace_py(h: float, step: float, sharpness: float) -> float:
     """Blend between smooth slope (sharpness=0) and sheer stepped cliff terraces (sharpness->1)."""
     if sharpness <= 0.01 or step <= 0.1:
         return h
@@ -144,6 +159,12 @@ def _smooth_terrace(h: float, step: float, sharpness: float) -> float:
     else:
         sf = 1.0 - 0.5 * ((2.0 * (1.0 - f)) ** p)
     return (base + sf) * step
+
+
+_vnoise = _cy_elev_vnoise if _cy_elev_vnoise is not None else _vnoise_py
+_fbm = _cy_elev_fbm if _cy_elev_fbm is not None else _fbm_py
+_ridged = _cy_elev_ridged if _cy_elev_ridged is not None else _ridged_py
+_smooth_terrace = _cy_elev_smooth_terrace if _cy_elev_smooth_terrace is not None else _smooth_terrace_py
 
 
 def _smoothstep(edge0: float, edge1: float, x: float) -> float:
@@ -201,6 +222,8 @@ def settlement_flatten_factor(x_ft: float, y_ft: float, world=None, settlements=
     s_list = _world_settlements(world) if settlements is None else settlements
     if not s_list:
         return 0.0
+    if _cy_settlement_flatten_factor is not None:
+        return _cy_settlement_flatten_factor(x_ft, y_ft, s_list)
     best = 0.0
     for sx, sy, r_in, r_out in s_list:
         dx = x_ft - sx

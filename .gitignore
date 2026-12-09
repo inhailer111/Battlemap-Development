@@ -16,6 +16,9 @@ dist/
 build/
 *.egg-info/
 *.spec
+core/_fast_kernels.c
+core/_fast_kernels*.so
+core/_fast_kernels*.pyd
 
 # Source design notes & internal planning docs (not needed at runtime)
 Contagion Notes/

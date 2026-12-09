@@ -151,3 +151,51 @@ html, body {
 }
 .rule-card strong { color: #f8fafc; }
 .empty-msg { font-size: 12px; color: #94a3b8; padding: 8px 0; }
+
+/* Contagion Survivor Web Sheet */
+.job-card {
+  background: #0f1b2e; border: 1px solid #2b456e; border-radius: 8px;
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 3px;
+}
+.job-title { font-size: 13px; font-weight: 800; color: #93c5fd; }
+.job-perk { font-size: 11px; color: #cbd5e1; line-height: 1.4; }
+.vital-sm { font-size: 12px; font-weight: 700; }
+.pill-danger { background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; }
+.stat-roll-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 5px; }
+.stat-roll-btn {
+  display: flex; justify-content: space-between; align-items: center;
+  background: #172033; border: 1px solid #2b3854; border-radius: 7px;
+  padding: 6px 9px; color: #f8fafc; cursor: pointer;
+}
+.stat-roll-btn:hover { background: #1e2d48; border-color: #60a5fa; }
+.stat-roll-btn .k { font-size: 11px; color: #94a3b8; font-weight: 700; }
+.stat-roll-btn .v { font-size: 13px; font-weight: 800; color: #93c5fd; }
+.weapon-list { display: flex; flex-direction: column; gap: 6px; }
+.weapon-card {
+  background: #0b111e; border: 1px solid #243047; border-radius: 8px;
+  padding: 7px 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.weapon-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 12px; }
+.weapon-head span { font-size: 10px; color: #94a3b8; }
+.weapon-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.wbtn {
+  border-radius: 6px; padding: 6px 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+  color: #fff; border: 1px solid transparent;
+}
+.wbtn-hit { background: #1e3a5f; border-color: #3b82f6; }
+.wbtn-hit:hover { background: #2563eb; }
+.wbtn-dmg { background: #7f1d1d; border-color: #ef4444; }
+.wbtn-dmg:hover { background: #991b1b; }
+.ammo-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.ammo-chip {
+  background: #0b111e; border: 1px solid #243047; border-radius: 6px;
+  padding: 5px 4px; text-align: center; display: flex; flex-direction: column;
+}
+.ammo-chip span { font-size: 10px; color: #94a3b8; }
+.ammo-chip strong { font-size: 13px; color: #f8fafc; }
+.gear-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.gear-chip {
+  background: #172033; border: 1px solid #2b3854; border-radius: 6px;
+  padding: 4px 7px; font-size: 11px; display: flex; flex-direction: column;
+}
+.gear-chip small { font-size: 9px; color: #94a3b8; }

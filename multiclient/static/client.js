@@ -215,39 +215,122 @@
 
     const cur = sheets.find(s => s.token_id === selectedSheetId) || sheets[0];
     const parts = [];
+
+    if (cur.job || cur.job_perk) {
+      parts.push(
+        `<div class="job-card">` +
+        `<div class="job-title">${escapeHtml(cur.job || cur.name)}</div>` +
+        (cur.job_perk ? `<div class="job-perk">${escapeHtml(cur.job_perk)}</div>` : '') +
+        `</div>`
+      );
+    }
+
     const v = cur.vitals || {};
     const vCards = [];
     if (v.hp_cur !== undefined || v.hp_max !== undefined) {
       vCards.push(`<div class="vital-card"><span class="vital-k">HP</span><span class="vital-v">${escapeHtml(v.hp_cur ?? '?')} / ${escapeHtml(v.hp_max ?? '?')}</span></div>`);
     }
-    ['ac', 'defense', 'quality', 'infection', 'exhaustion', 'stress', 'sanity'].forEach(k => {
-      if (v[k] !== undefined) {
-        vCards.push(`<div class="vital-card"><span class="vital-k">${escapeHtml(k)}</span><span class="vital-v">${escapeHtml(v[k])}</span></div>`);
-      }
-    });
+    if (cur.move_sq !== null && cur.move_sq !== undefined) {
+      vCards.push(`<div class="vital-card"><span class="vital-k">Move</span><span class="vital-v">${escapeHtml(cur.move_sq)} sq (${escapeHtml(cur.move_sq * 5)} ft)</span></div>`);
+    }
+    if (cur.wound_state) {
+      vCards.push(`<div class="vital-card"><span class="vital-k">Wound</span><span class="vital-v vital-sm">${escapeHtml(cur.wound_state)}</span></div>`);
+    }
+    if (cur.layout === 'contagion') {
+      if (v.infection !== undefined) vCards.push(`<div class="vital-card"><span class="vital-k">Infection</span><span class="vital-v">${escapeHtml(v.infection)} / 6</span></div>`);
+      if (v.exhaustion !== undefined) vCards.push(`<div class="vital-card"><span class="vital-k">Exhaustion</span><span class="vital-v">${escapeHtml(v.exhaustion)} / 4</span></div>`);
+      if (v.stress !== undefined) vCards.push(`<div class="vital-card"><span class="vital-k">Stress</span><span class="vital-v">${escapeHtml(v.stress)} / 10</span></div>`);
+      if (cur.armor) vCards.push(`<div class="vital-card"><span class="vital-k">Armor</span><span class="vital-v vital-sm">${escapeHtml(cur.armor)}</span></div>`);
+    } else {
+      ['ac', 'defense', 'quality', 'infection', 'exhaustion', 'stress', 'sanity'].forEach(k => {
+        if (v[k] !== undefined) {
+          vCards.push(`<div class="vital-card"><span class="vital-k">${escapeHtml(k)}</span><span class="vital-v">${escapeHtml(v[k])}</span></div>`);
+        }
+      });
+    }
     if (vCards.length) parts.push(`<div class="vitals-grid">${vCards.join('')}</div>`);
 
-    if (cur.statuses && cur.statuses.length) {
-      parts.push(`<div class="perm-badges">${cur.statuses.map(st => `<span class="pill pill-warn">${escapeHtml(st)}</span>`).join('')}</div>`);
+    const allBadges = [];
+    (cur.ailments || []).forEach(a => allBadges.push(`<span class="pill pill-danger">${escapeHtml(a)}</span>`));
+    (cur.statuses || []).forEach(st => {
+      if (!(cur.ailments || []).includes(st)) {
+        allBadges.push(`<span class="pill pill-warn">${escapeHtml(st)}</span>`);
+      }
+    });
+    if (allBadges.length) {
+      parts.push(`<div class="perm-badges">${allBadges.join('')}</div>`);
     }
-    if (cur.stats && cur.stats.length) {
+
+    if (cur.stat_rolls && cur.stat_rolls.length) {
+      parts.push(`<div class="section-lbl">Core Stats (Tap to Roll)</div><div class="stat-roll-grid">${
+        cur.stat_rolls.map(sr =>
+          `<button class="stat-roll-btn" data-formula="${escapeHtml(sr.formula)}" data-label="${escapeHtml(sr.roll_label)}">` +
+          `<span class="k">${escapeHtml(sr.label)}</span><span class="v">${escapeHtml(sr.val)}</span></button>`
+        ).join('')
+      }</div>`);
+    } else if (cur.stats && cur.stats.length) {
       parts.push(`<div class="section-lbl">Attributes</div><div class="stats-grid">${
         cur.stats.map(st => `<div class="stat-chip"><div class="k">${escapeHtml(st.label)}</div><div class="v">${escapeHtml(st.val)}</div></div>`).join('')
       }</div>`);
     }
+
+    if (cur.contagion_weapons && cur.contagion_weapons.length) {
+      parts.push(`<div class="section-lbl">2-Step Combat Weapons</div><div class="weapon-list">${
+        cur.contagion_weapons.map(w => {
+          const modTag = w.dmg_mod ? (w.dmg_mod > 0 ? ` +${w.dmg_mod}` : ` ${w.dmg_mod}`) : '';
+          return (
+            `<div class="weapon-card">` +
+            `<div class="weapon-head"><strong>${escapeHtml(w.slot)}: ${escapeHtml(w.name)}</strong><span>${escapeHtml(w.weapon_class)}${escapeHtml(modTag)}</span></div>` +
+            `<div class="weapon-actions">` +
+            `<button class="wbtn wbtn-hit" data-formula="${escapeHtml(w.hit_formula)}" data-label="${escapeHtml(w.name)} Hit">1. Hit (${escapeHtml(w.hit_formula)})</button>` +
+            `<button class="wbtn wbtn-dmg" data-wclass="${escapeHtml(w.weapon_class)}" data-mod="${escapeHtml(w.dmg_mod || 0)}" data-label="${escapeHtml(w.name)} DMG">2. DMG (d20)</button>` +
+            `</div></div>`
+          );
+        }).join('')
+      }</div>`);
+    }
+
+    const ammoEntries = Object.entries(cur.ammo || {});
+    if (ammoEntries.length) {
+      parts.push(`<div class="section-lbl">Ammo</div><div class="ammo-strip">${
+        ammoEntries.map(([ak, av]) => `<div class="ammo-chip"><span>${escapeHtml(ak)}</span><strong>${escapeHtml(av)}</strong></div>`).join('')
+      }</div>`);
+    }
+
     if (cur.macros && cur.macros.length) {
       parts.push(`<div class="section-lbl">Weapons &amp; Roll Macros</div><div class="macro-list">${
         cur.macros.map(m => `<button class="macro-btn" data-formula="${escapeHtml(m.formula)}" data-label="${escapeHtml(m.name)}"><span>${escapeHtml(m.name)}</span><code>${escapeHtml(m.formula)}</code></button>`).join('')
       }</div>`);
     }
+
+    if (cur.inventory && cur.inventory.length) {
+      parts.push(`<div class="section-lbl">Carried Gear</div><div class="gear-list">${
+        cur.inventory.map(it =>
+          `<div class="gear-chip"><span>${escapeHtml(it.name)}</span><small>${escapeHtml(it.size)}${it.condition ? ' · ' + escapeHtml(it.condition) : ''}</small></div>`
+        ).join('')
+      }</div>`);
+    }
+
     if (cur.notes) {
       parts.push(`<div class="section-lbl">Character Notes</div><div class="shared-notes">${escapeHtml(cur.notes)}</div>`);
     }
     sheetBody.innerHTML = parts.join('') || '<div class="empty-msg">No character sheet fields saved on this token yet.</div>';
-    sheetBody.querySelectorAll('.macro-btn').forEach(btn => {
+    sheetBody.querySelectorAll('.macro-btn, .stat-roll-btn, .wbtn-hit').forEach(btn => {
       btn.addEventListener('click', () => {
         if (ws && ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'roll_dice', formula: btn.dataset.formula, label: btn.dataset.label }));
+        }
+      });
+    });
+    sheetBody.querySelectorAll('.wbtn-dmg').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({
+            type: 'roll_contagion_damage',
+            weapon_class: btn.dataset.wclass,
+            flat_bonus: parseInt(btn.dataset.mod || '0', 10) || 0,
+            label: btn.dataset.label,
+          }));
         }
       });
     });

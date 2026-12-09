@@ -2,8 +2,30 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 from dataclasses import dataclass, field, MISSING
 from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+try:
+    from core._fast_kernels import (
+        mix_fast as _cy_mix_fast,
+        smooth_noise_2d as _cy_smooth_noise_2d,
+        fbm_2d as _cy_fbm_2d,
+        dist_point_to_segment as _cy_dist_point_to_segment,
+        rot_rect_corners as _cy_rot_rect_corners,
+        rot_rects_overlap as _cy_rot_rects_overlap,
+        check_building_clear as _cy_check_building_clear,
+    )
+    CYTHON_ENABLED = True
+except ImportError:
+    _cy_mix_fast = None
+    _cy_smooth_noise_2d = None
+    _cy_fbm_2d = None
+    _cy_dist_point_to_segment = None
+    _cy_rot_rect_corners = None
+    _cy_rot_rects_overlap = None
+    _cy_check_building_clear = None
+    CYTHON_ENABLED = False
 
 
 CHUNK_FT: int = 250
@@ -195,6 +217,8 @@ TOWN_SUFFIXES = [
 
 def mix(*vals: int) -> int:
     """Deterministic integer hash mixer for seeded procedural generation."""
+    if _cy_mix_fast is not None:
+        return _cy_mix_fast(vals)
     h = 0x9E3779B97F4A7C15
     for v in vals:
         x = int(v) & 0xFFFFFFFFFFFFFFFF
@@ -208,7 +232,7 @@ def mix(*vals: int) -> int:
     return h
 
 
-def _smooth_noise_2d(x: float, y: float, seed: int) -> float:
+def _smooth_noise_2d_py(x: float, y: float, seed: int) -> float:
     ix = math.floor(x)
     iy = math.floor(y)
     fx = x - ix
@@ -243,17 +267,21 @@ def _smooth_noise_2d(x: float, y: float, seed: int) -> float:
     return top + (bot - top) * uy
 
 
-def _fbm_2d(x: float, y: float, seed: int, octaves: int = 3) -> float:
+def _fbm_2d_py(x: float, y: float, seed: int, octaves: int = 3) -> float:
     total = 0.0
     amp = 0.5
     freq = 1.0
     norm = 0.0
     for i in range(octaves):
-        total += amp * _smooth_noise_2d(x * freq, y * freq, seed + i * 131)
+        total += amp * _smooth_noise_2d_py(x * freq, y * freq, seed + i * 131)
         norm += amp
         amp *= 0.5
         freq *= 2.05
     return total / max(1e-6, norm)
+
+
+_smooth_noise_2d = _cy_smooth_noise_2d if _cy_smooth_noise_2d is not None else _smooth_noise_2d_py
+_fbm_2d = _cy_fbm_2d if _cy_fbm_2d is not None else _fbm_2d_py
 
 
 def _safe_float(val: object, default: float) -> float:
@@ -533,7 +561,7 @@ def chaikin(
     return coords
 
 
-def _dist_point_to_segment(
+def _dist_point_to_segment_py(
     px: float, py: float, ax: float, ay: float, bx: float, by: float
 ) -> float:
     dx, dy = bx - ax, by - ay
@@ -544,6 +572,11 @@ def _dist_point_to_segment(
     proj_x = ax + t * dx
     proj_y = ay + t * dy
     return math.hypot(px - proj_x, py - proj_y)
+
+
+_dist_point_to_segment = (
+    _cy_dist_point_to_segment if _cy_dist_point_to_segment is not None else _dist_point_to_segment_py
+)
 
 
 def _clip_polygon_halfplane(
@@ -689,11 +722,41 @@ class WorldGen:
         self.H = max(1.0, self.y1 - self.y0)
         self.done = set()
         self._used_names = set()
+        self._plan_lock = threading.RLock()
         self._block_cache: Dict[Tuple[int, int, int], List[dict]] = {}
+        self._style_params_cache: Dict[str, dict] = {}
+        self._warped_node_cache: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
+        self._block_active_cache: Dict[Tuple[int, int, int], bool] = {}
+        self._ring_node_cache: Dict[Tuple[int, int, int], Tuple[float, float]] = {}
+        self._ring_active_cache: Dict[Tuple[int, int, int], bool] = {}
+        self._water_cell_cache: Dict[Tuple[int, int], Optional[bool]] = {}
+        self._highway_bboxes: Optional[List[Tuple[float, float, float, float, dict]]] = None
         self._settlement_plans: Dict[int, dict] = {}
         self._build_counties()
         self._build_state_settlements()
         self._build_rivers()
+        self.starting_town_name: str = ""
+        self._pick_starting_town()
+
+    def _pick_starting_town(self) -> Optional[Settlement]:
+        """Deterministically designate one well-centered town as the world's Starting Town."""
+        cx = (self.x0 + self.x1) * 0.5
+        cy = (self.y0 + self.y1) * 0.5
+        pool = list(self.towns) or list(self.cities) or list(self.villages)
+        if not pool:
+            self.starting_town_name = ""
+            return None
+        chosen = min(pool, key=lambda s: math.hypot(s.x - cx, s.y - cy))
+        self.starting_town_name = chosen.name
+        return chosen
+
+    def get_starting_town(self) -> Optional[Settlement]:
+        """Return the designated Starting Town settlement (picking one if unset)."""
+        if self.starting_town_name:
+            for s in self.all_settlements():
+                if s.name == self.starting_town_name:
+                    return s
+        return self._pick_starting_town()
 
     def stats(self) -> dict:
         return {
@@ -767,6 +830,23 @@ class WorldGen:
         return max(0.0, min(1.0, m + bias))
 
     def is_water(self, x: float, y: float) -> bool:
+        # Macro elevation varies over tens of thousands of feet; cache unambiguous 120-ft land/water cells
+        # and fall back to exact elevation() only along shoreline transition cells.
+        cell_key = (int(math.floor(x * (1.0 / 120.0))), int(math.floor(y * (1.0 / 120.0))))
+        cached = self._water_cell_cache.get(cell_key)
+        if cached is not None:
+            return cached
+        if cell_key not in self._water_cell_cache:
+            e = self.elevation((cell_key[0] + 0.5) * 120.0, (cell_key[1] + 0.5) * 120.0)
+            if len(self._water_cell_cache) >= 16384:
+                self._water_cell_cache.clear()
+            if e > -0.38:
+                self._water_cell_cache[cell_key] = False
+                return False
+            if e < -0.46:
+                self._water_cell_cache[cell_key] = True
+                return True
+            self._water_cell_cache[cell_key] = None
         return self.elevation(x, y) < -0.42
 
     def biome_at(self, x: float, y: float) -> str:
@@ -1219,6 +1299,7 @@ class WorldGen:
             "include_buildings": self.include_buildings,
             "state_bounds": list(self.state_bounds) if self.state_bounds else None,
             "done": sorted([list(k) for k in self.done]),
+            "starting_town_name": self.starting_town_name,
         }
 
     @classmethod
@@ -1239,6 +1320,8 @@ class WorldGen:
             kwargs["state_bounds"] = tuple(float(v) for v in bounds)
         w = cls(**kwargs)
         w.done = {tuple(k) for k in d.get("done", []) if isinstance(k, (list, tuple)) and len(k) == 2}
+        if d.get("starting_town_name"):
+            w.starting_town_name = str(d["starting_town_name"])
         return w
 
     def settlements_near(self, x: float, y: float, max_dist: float) -> List[Settlement]:
@@ -1302,20 +1385,34 @@ class WorldGen:
                     GENRE_DATA[self.genre]["road_style"],
                 )
             )
+            self._highway_bboxes = None
         if include_buildings:
             self.include_buildings = True
         return town
 
     def roads_in_rect(self, x0: float, y0: float, x1: float, y1: float) -> List[dict]:
+        hb = self._highway_bboxes
+        if hb is None or len(hb) != len(self.highways):
+            hb = []
+            for road in self.highways:
+                pts = road.get("pts", [])
+                if not pts:
+                    continue
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                hb.append((min(xs), min(ys), max(xs), max(ys), road))
+            self._highway_bboxes = hb
         out: List[dict] = []
-        for road in self.highways:
+        for rx0, ry0, rx1, ry1, road in hb:
+            if rx1 < x0 or rx0 > x1 or ry1 < y0 or ry0 > y1:
+                continue
             pts = road.get("pts", [])
             for (ax, ay), (bx, by) in zip(pts, pts[1:]):
                 if (
-                    max(ax, bx) >= x0
-                    and min(ax, bx) <= x1
-                    and max(ay, by) >= y0
-                    and min(ay, by) <= y1
+                    (ax if ax > bx else bx) >= x0
+                    and (ax if ax < bx else bx) <= x1
+                    and (ay if ay > by else by) >= y0
+                    and (ay if ay < by else by) <= y1
                 ):
                     out.append(road)
                     break
@@ -1429,27 +1526,39 @@ class WorldGen:
                 return [
                     ("clinic", "Clinic", "medical", 50.0, 35.0),
                     ("police", "Police", "police", 50.0, 35.0),
+                    ("fire_station", "Fire Stn", "commercial", 55.0, 40.0),
                     ("hardware", "Hardware", "hardware", 55.0, 35.0),
                     ("gas_station", "Gas Station", "gas_station", 45.0, 30.0),
                     ("market", "Market", "commercial", 55.0, 40.0),
                     ("pharmacy", "Pharmacy", "medical", 40.0, 30.0),
-                    ("fire_station", "Fire Stn", "commercial", 55.0, 40.0),
+                    ("hardware", "Auto Repair", "hardware", 50.0, 35.0),
+                    ("relay", "Data Center", "commercial", 50.0, 35.0),
+                    ("depot", "Sorting Hub", "industrial", 55.0, 35.0),
+                    ("hall", "Veterans Hall", "commercial", 50.0, 35.0),
+                    ("warehouse", "Cold Storage", "industrial", 60.0, 40.0),
                     ("apartments", "Apartments", "residential", 60.0, 35.0),
+                    ("cottage", "Ranger Outpost", "residential", 40.0, 30.0),
                 ]
             return [
                 ("clinic", "Hospital", "medical", 70.0, 45.0),
                 ("police", "Police HQ", "police", 60.0, 40.0),
                 ("fire_station", "Fire Stn", "commercial", 60.0, 40.0),
+                ("relay", "Data Center", "commercial", 55.0, 35.0),
+                ("market", "Mall", "commercial", 70.0, 45.0),
+                ("hardware", "Auto Repair", "hardware", 55.0, 35.0),
+                ("hardware", "Construction", "hardware", 60.0, 35.0),
+                ("depot", "Sorting Hub", "industrial", 60.0, 35.0),
+                ("warehouse", "Sanitation Bay", "industrial", 55.0, 35.0),
+                ("warehouse", "Cold Storage", "industrial", 65.0, 40.0),
+                ("hall", "Veterans Hall", "commercial", 55.0, 35.0),
+                ("cottage", "Ranger Outpost", "residential", 45.0, 30.0),
                 ("hardware", "Hardware", "hardware", 60.0, 40.0),
                 ("gun_shop", "Gun Shop", "police", 45.0, 30.0),
                 ("pharmacy", "Pharmacy", "medical", 45.0, 30.0),
                 ("gas_station", "Gas Station", "gas_station", 45.0, 30.0),
-                ("gas_station", "Gas Station", "gas_station", 45.0, 30.0),
                 ("market", "Supermarket", "commercial", 65.0, 45.0),
-                ("market", "Market", "commercial", 50.0, 35.0),
                 ("apartments", "Apartments", "residential", 65.0, 35.0),
                 ("apartments", "Apartments", "residential", 65.0, 35.0),
-                ("apartments", "Apartments", "residential", 60.0, 35.0),
             ]
         if self.genre == "Sci-Fi":
             if settlement_kind == "village":
@@ -2298,6 +2407,8 @@ class WorldGen:
     # ------------------------------------------------------------------ O(1) Organic Curved-Web & Ring-Radial Town Engine
     @staticmethod
     def _rot_rect_corners(cx: float, cy: float, w: float, h: float, angle_deg: float) -> List[Tuple[float, float]]:
+        if _cy_rot_rect_corners is not None:
+            return _cy_rot_rect_corners(cx, cy, w, h, angle_deg)
         rad = math.radians(angle_deg)
         ca, sa = math.cos(rad), math.sin(rad)
         hw, hh = w * 0.5, h * 0.5
@@ -2315,6 +2426,8 @@ class WorldGen:
         pad: float = 3.0,
     ) -> bool:
         """Exact 2D SAT overlap test for two rotated rectangles with margin pad."""
+        if _cy_rot_rects_overlap is not None:
+            return _cy_rot_rects_overlap(c1, c2, pad)
         axes = []
         for poly in (c1, c2):
             for i in range(2):
@@ -2378,6 +2491,9 @@ class WorldGen:
 
     def _style_params(self, s: Settlement) -> dict:
         style = s.style or "suburban"
+        cached = self._style_params_cache.get(style)
+        if cached is not None:
+            return cached
         if self.genre == "Fantasy":
             main_st = "Cobblestone"
             sec_st = "Dirt"
@@ -2432,7 +2548,11 @@ class WorldGen:
                 "flow_amp": 85.0, "node_jitter": 26.0, "edge_bend": 14.0, "drop_prob": 0.18,
             },
         }
-        return presets.get(style, presets["suburban"])
+        for k_st, v_st in presets.items():
+            self._style_params_cache[k_st] = v_st
+        res = presets.get(style, presets["suburban"])
+        self._style_params_cache[style] = res
+        return res
 
     def _settlement_norm_dist(self, s: Settlement, px: float, py: float) -> float:
         """Return normalized radial distance from settlement center (<= 1.0 is inside organic urban footprint)."""
@@ -2541,6 +2661,16 @@ class WorldGen:
                     return (ax + (bx - ax) * t, ay + (by - ay) * t)
             return edge_pts[-1]
 
+        # Precompute road segment AABBs once per curve for fast rejection before exact segment distance
+        road_seg_boxes = [
+            (
+                rx0, ry0, rx1, ry1, rw * 0.5 + 2.5,
+                rx0 if rx0 < rx1 else rx1, rx1 if rx0 < rx1 else rx0,
+                ry0 if ry0 < ry1 else ry1, ry1 if ry0 < ry1 else ry0,
+            )
+            for rx0, ry0, rx1, ry1, rw in all_road_segs
+        ]
+
         cur = 12.0
         while cur < total_len - 18.0:
             if is_dt:
@@ -2591,34 +2721,44 @@ class WorldGen:
                 cur += bw + gap
                 continue
 
-            corners = self._rot_rect_corners(bcx, bcy, bw, bh, angle_deg)
+            corners = _cy_rot_rect_corners(bcx, bcy, bw, bh, angle_deg) if _cy_rot_rect_corners is not None else self._rot_rect_corners(bcx, bcy, bw, bh, angle_deg)
             br = 0.5 * math.hypot(bw, bh)
 
-            # Guard against all road sub-segments (exact corner distance)
-            clear = True
-            for rx0, ry0, rx1, ry1, rw in all_road_segs:
-                min_d = rw * 0.5 + 2.5
-                if _dist_point_to_segment(bcx, bcy, rx0, ry0, rx1, ry1) > min_d + br + 4.0:
+            if _cy_check_building_clear is not None:
+                if not _cy_check_building_clear(bcx, bcy, br, corners, road_seg_boxes, placed_polys, 3.0):
+                    cur += 14.0
                     continue
-                for cpx, cpy in corners:
-                    if _dist_point_to_segment(cpx, cpy, rx0, ry0, rx1, ry1) < min_d:
-                        clear = False
+            else:
+                # Guard against all road sub-segments (fast AABB reject + exact corner distance)
+                clear = True
+                for rx0, ry0, rx1, ry1, min_d, sx0, sx1, sy0, sy1 in road_seg_boxes:
+                    reach = min_d + br + 4.0
+                    if bcx < sx0 - reach or bcx > sx1 + reach or bcy < sy0 - reach or bcy > sy1 + reach:
+                        continue
+                    if _dist_point_to_segment(bcx, bcy, rx0, ry0, rx1, ry1) > reach:
+                        continue
+                    for cpx, cpy in corners:
+                        if _dist_point_to_segment(cpx, cpy, rx0, ry0, rx1, ry1) < min_d:
+                            clear = False
+                            break
+                    if not clear:
                         break
                 if not clear:
-                    break
-            if not clear:
-                cur += 14.0
-                continue
+                    cur += 14.0
+                    continue
 
-            # Guard against previously placed rotated buildings via fast circle + exact SAT
-            for ocx, ocy, obr, ocorners in placed_polys:
-                if math.hypot(bcx - ocx, bcy - ocy) < br + obr + 4.0:
-                    if self._rot_rects_overlap(corners, ocorners, pad=3.0):
-                        clear = False
-                        break
-            if not clear:
-                cur += 14.0
-                continue
+                # Guard against previously placed rotated buildings via fast squared-distance + exact SAT
+                for ocx, ocy, obr, ocorners in placed_polys:
+                    lim = br + obr + 4.0
+                    ddx = bcx - ocx
+                    ddy = bcy - ocy
+                    if ddx * ddx + ddy * ddy < lim * lim:
+                        if self._rot_rects_overlap(corners, ocorners, pad=3.0):
+                            clear = False
+                            break
+                if not clear:
+                    cur += 14.0
+                    continue
 
             placed_polys.append((bcx, bcy, br, corners))
             specs.append({
@@ -2709,37 +2849,54 @@ class WorldGen:
             return (s.x, s.y)
         n_spokes = 6 * ring
         j = idx % n_spokes
+        ck = (s.uid, ring, j)
+        cached = self._ring_node_cache.get(ck)
+        if cached is not None:
+            return cached
         r_base = 115.0 + (ring - 1) * 195.0
         ang_offset = (s.uid % 360) * (math.pi / 180.0)
         ang = ang_offset + math.tau * j / n_spokes
         bx = s.x + math.cos(ang) * r_base
         by = s.y + math.sin(ang) * r_base
         # Smooth organic terrain warp so concentric rings curve naturally with the landscape!
-        fx = _fbm_2d(bx * 0.0012, by * 0.0012, self.seed + (s.uid % 991), octaves=2) * 2.0 - 1.0
-        fy = _fbm_2d(bx * 0.0012, by * 0.0012, self.seed + (s.uid % 991) + 277, octaves=2) * 2.0 - 1.0
+        s_off = self.seed + (s.uid % 991)
+        fx = _fbm_2d(bx * 0.0012, by * 0.0012, s_off, octaves=2) * 2.0 - 1.0
+        fy = _fbm_2d(bx * 0.0012, by * 0.0012, s_off + 277, octaves=2) * 2.0 - 1.0
         jrng = random.Random(mix(self.seed, s.uid, ring, j, 619))
         w_amp = min(95.0, 28.0 + ring * 18.0)
-        wx = bx + fx * w_amp + jrng.uniform(-16.0, 16.0)
-        wy = by + fy * w_amp + jrng.uniform(-16.0, 16.0)
-        return (wx, wy)
+        res = (bx + fx * w_amp + jrng.uniform(-16.0, 16.0), by + fy * w_amp + jrng.uniform(-16.0, 16.0))
+        if len(self._ring_node_cache) >= 32768:
+            self._ring_node_cache.clear()
+        self._ring_node_cache[ck] = res
+        return res
 
     def _is_ring_cell_active(self, s: Settlement, ring: int, spoke: int) -> bool:
         if ring == 0:
             return not self.is_water(s.x, s.y)
         n_sp = 6 * ring
         j = spoke % n_sp
+        ck = (s.uid, ring, j)
+        cached = self._ring_active_cache.get(ck)
+        if cached is not None:
+            return cached
         a = self._ring_node(s, ring, j)
         b = self._ring_node(s, ring, j + 1)
         mx, my = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
         if self.is_water(mx, my):
-            return False
-        d = self._settlement_norm_dist(s, mx, my)
-        if d <= 0.94:
-            return True
-        if d <= 1.06:
-            h = (mix(self.seed, s.uid, ring, j, 83) & 0xFFFF) / 65535.0
-            return h < (1.06 - d) / 0.14
-        return False
+            res = False
+        else:
+            d = self._settlement_norm_dist(s, mx, my)
+            if d <= 0.94:
+                res = True
+            elif d <= 1.06:
+                h = (mix(self.seed, s.uid, ring, j, 83) & 0xFFFF) / 65535.0
+                res = h < (1.06 - d) / 0.14
+            else:
+                res = False
+        if len(self._ring_active_cache) >= 32768:
+            self._ring_active_cache.clear()
+        self._ring_active_cache[ck] = res
+        return res
 
     def _get_ring_cell_specs(self, s: Settlement, ring: int, spoke: int) -> List[dict]:
         cache_key = (s.uid, 10000 + ring, spoke)
@@ -2874,25 +3031,41 @@ class WorldGen:
 
     # ---- Mode 2: Noise-Warped Organic Web Topology (Curved Suburbs, Rural, Timber, Industrial, Hybrid Metro)
     def _warped_node(self, s: Settlement, col: int, row: int) -> Tuple[float, float]:
+        ck = (s.uid, col, row)
+        cached = self._warped_node_cache.get(ck)
+        if cached is not None:
+            return cached
         p = self._style_params(s)
         bx = self._snap5(s.x) + col * p["bw"]
         by = self._snap5(s.y) + row * p["bh"]
-        dist = math.hypot(bx - s.x, by - s.y)
-        # Urban Metro keeps a compact structured downtown core (dist < 380 ft) that bends smoothly into curved suburbs!
+        # Urban Metro keeps a compact structured downtown core (dist < 360 ft) that bends smoothly into curved suburbs!
         if s.style == "metro":
+            dist = math.hypot(bx - s.x, by - s.y)
             t = max(0.0, min(1.0, (dist - 360.0) / 520.0))
             warp_mult = t * t * (3.0 - 2.0 * t)
         else:
             warp_mult = 1.0
-        # Smooth low-frequency terrain-flow displacement + per-node organic jitter
-        fx = _fbm_2d(bx * 0.00105, by * 0.00105, self.seed + (s.uid % 997), octaves=2) * 2.0 - 1.0
-        fy = _fbm_2d(bx * 0.00105, by * 0.00105, self.seed + (s.uid % 997) + 313, octaves=2) * 2.0 - 1.0
-        jrng = random.Random(mix(self.seed, s.uid, col, row, 421))
-        jx = jrng.uniform(-1.0, 1.0) * p["node_jitter"]
-        jy = jrng.uniform(-1.0, 1.0) * p["node_jitter"]
-        return (bx + (fx * p["flow_amp"] + jx) * warp_mult, by + (fy * p["flow_amp"] + jy) * warp_mult)
+        if warp_mult <= 0.0:
+            res = (bx, by)
+        else:
+            # Smooth low-frequency terrain-flow displacement + per-node organic jitter
+            s_off = self.seed + (s.uid % 997)
+            fx = _fbm_2d(bx * 0.00105, by * 0.00105, s_off, octaves=2) * 2.0 - 1.0
+            fy = _fbm_2d(bx * 0.00105, by * 0.00105, s_off + 313, octaves=2) * 2.0 - 1.0
+            jrng = random.Random(mix(self.seed, s.uid, col, row, 421))
+            jx = jrng.uniform(-1.0, 1.0) * p["node_jitter"]
+            jy = jrng.uniform(-1.0, 1.0) * p["node_jitter"]
+            res = (bx + (fx * p["flow_amp"] + jx) * warp_mult, by + (fy * p["flow_amp"] + jy) * warp_mult)
+        if len(self._warped_node_cache) >= 32768:
+            self._warped_node_cache.clear()
+        self._warped_node_cache[ck] = res
+        return res
 
     def _is_block_active(self, s: Settlement, col: int, row: int) -> bool:
+        ck = (s.uid, col, row)
+        cached = self._block_active_cache.get(ck)
+        if cached is not None:
+            return cached
         n00 = self._warped_node(s, col, row)
         n10 = self._warped_node(s, col + 1, row)
         n11 = self._warped_node(s, col + 1, row + 1)
@@ -2900,14 +3073,20 @@ class WorldGen:
         bcx = (n00[0] + n10[0] + n11[0] + n01[0]) * 0.25
         bcy = (n00[1] + n10[1] + n11[1] + n01[1]) * 0.25
         if self.is_water(bcx, bcy):
-            return False
-        d = self._settlement_norm_dist(s, bcx, bcy)
-        if d <= 0.92:
-            return True
-        if d <= 1.05:
-            h = (mix(self.seed, s.uid, col, row, 71) & 0xFFFF) / 65535.0
-            return h < (1.05 - d) / 0.14
-        return False
+            res = False
+        else:
+            d = self._settlement_norm_dist(s, bcx, bcy)
+            if d <= 0.92:
+                res = True
+            elif d <= 1.05:
+                h = (mix(self.seed, s.uid, col, row, 71) & 0xFFFF) / 65535.0
+                res = h < (1.05 - d) / 0.14
+            else:
+                res = False
+        if len(self._block_active_cache) >= 32768:
+            self._block_active_cache.clear()
+        self._block_active_cache[ck] = res
+        return res
 
     def _block_district(self, s: Settlement, col: int, row: int, bcx: float, bcy: float, d_norm: float) -> str:
         p = self._style_params(s)
@@ -3154,10 +3333,9 @@ class WorldGen:
         return self._cache_block(cache_key, specs)
 
     def _cache_block(self, key: Tuple[int, int, int], specs: List[dict]) -> Dict[Tuple[int, int], List[dict]]:
-        """Store specs in bounded _block_cache (FIFO eviction above 1500 blocks to cap RAM on all devices)."""
-        if len(self._block_cache) >= 1500:
-            # Evict oldest ~250 entries in O(250)
-            for old_k in list(self._block_cache.keys())[:250]:
+        """Store specs in bounded _block_cache (FIFO eviction above 6000 blocks so large towns never thrash)."""
+        if len(self._block_cache) >= 6000:
+            for old_k in list(self._block_cache.keys())[:800]:
                 self._block_cache.pop(old_k, None)
         ch = float(self.CHUNK_FT)
         by_ch: Dict[Tuple[int, int], List[dict]] = {}
@@ -3277,6 +3455,10 @@ class WorldGen:
 
     def plan_chunk(self, cx: int, cy: int) -> List[dict]:
         """Emit deterministic County-styled town/city blocks owned by chunk (cx, cy) plus wilderness props."""
+        with self._plan_lock:
+            return self._plan_chunk_unlocked(cx, cy)
+
+    def _plan_chunk_unlocked(self, cx: int, cy: int) -> List[dict]:
         ch = float(self.CHUNK_FT)
         x0, y0 = cx * ch, cy * ch
         x1, y1 = x0 + ch, y0 + ch

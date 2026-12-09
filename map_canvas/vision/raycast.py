@@ -5,6 +5,11 @@ so vision math stays fast, isolated, and straightforward to unit-test.
 """
 import math
 
+try:
+    from core._fast_kernels import cast_rays_batch as _cy_cast_rays_batch
+except ImportError:
+    _cy_cast_rays_batch = None
+
 
 def segs_near(segs, c, R: float) -> bool:
     """Fast AABB test checking whether a list of (x1, y1, x2, y2) segments overlaps circle (c, R)."""
@@ -111,6 +116,9 @@ def visibility_polygon(cx: float, cy: float, R: float, walls):
                             angles.append(a)
 
     angles.sort()
+    if _cy_cast_rays_batch is not None:
+        return _cy_cast_rays_batch(cx, cy, R, angles, segs)
+
     pts, hits = [], set()
     cos_fn, sin_fn = math.cos, math.sin
     if not segs:
@@ -158,6 +166,11 @@ def visibility_cone_polygon(cx: float, cy: float, R: float, facing_deg: float, c
                                 rel_angles.append(ra)
 
     rel_angles.sort()
+    if _cy_cast_rays_batch is not None:
+        abs_angles = [center_rad + ra for ra in rel_angles]
+        ray_pts, hits = _cy_cast_rays_batch(cx, cy, R, abs_angles, segs)
+        return [(cx, cy)] + ray_pts, hits
+
     pts = [(cx, cy)]
     hits = set()
     cos_fn, sin_fn = math.cos, math.sin

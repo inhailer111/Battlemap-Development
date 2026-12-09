@@ -1,8 +1,8 @@
 import random
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
 )
 from core.clock_dice import CONTAGION_WEAPON_CLASSES
 from ui_docks.sheets.base import (
@@ -40,6 +40,7 @@ def default_sheet(token_profile: dict, token_name: str, ruleset_profile: dict) -
         "infection": 0,
         "exhaustion": 0,
         "stress": 0,
+        "ailments": [],
         "primary_weapon": "",
         "primary_class": "Heavy Melee (2H)",
         "primary_mod": 0,
@@ -152,13 +153,32 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
         br = int(stats.get("brawn", 1))
         ag = int(stats.get("agility", 1))
         exh = int(s.get("exhaustion", 0))
-        max_hp = 10 + 2 * br
+        inf = int(s.get("infection", 0))
+        ailments = set(s.get("ailments") or [])
+        base_hp = max(1, 10 + 2 * br - (3 if "Poisoned" in ailments else 0))
+        max_hp = max(1, base_hp // 2) if exh >= 3 else base_hp
+        hp_flags = []
+        if "Poisoned" in ailments:
+            hp_flags.append("-3 Poison")
         if exh >= 3:
-            max_hp = max(1, max_hp // 2)
-        mv = 5 + (ag // 2) - (1 if exh >= 2 else 0)
-        lbl_hp_max.setText(f"/ {max_hp} Max" + (" (Halved)" if exh >= 3 else ""))
+            hp_flags.append("Halved")
+        hp_note = f" ({', '.join(hp_flags)})" if hp_flags else ""
+        lbl_hp_max.setText(f"/ {max_hp} Max{hp_note}")
         sp_hp_cur.setRange(0, max(30, max_hp + 10))
-        lbl_move.setText(f"Move: {max(1, mv)} sq ({max(1, mv) * 5} ft)")
+
+        if "Grappled" in ailments:
+            lbl_move.setText("Move: 0 sq (Grappled)")
+        else:
+            mv = 2 if "Broken Leg" in ailments else (5 + (ag // 2))
+            if s.get("wound_state") == "Wounded (-2)":
+                mv -= 1
+            if exh >= 2:
+                mv -= 1
+            if inf >= 5:
+                mv = max(1, mv // 2)
+            mv = max(1, mv)
+            no_sprint = " · No Sprint" if ("Broken Leg" in ailments or exh >= 2 or inf >= 5) else ""
+            lbl_move.setText(f"Move: {mv} sq ({mv * 5} ft{no_sprint})")
 
     for row_i, (key, title, hint) in enumerate((
         ("brawn", "Brawn", "Melee / Carry"),
@@ -188,8 +208,12 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
         def _make_roll_cb(k, t):
             def _rcb():
                 mod = int(stats.get(k, 0))
-                pen = -2 if s.get("wound_state") == "Wounded (-2)" else 0
+                pen = 0
+                if s.get("wound_state") == "Wounded (-2)" and k in ("brawn", "agility"):
+                    pen -= 2
                 if int(s.get("exhaustion", 0)) >= 1 and k in ("agility", "wits"):
+                    pen -= 1
+                if int(s.get("infection", 0)) in (3, 4) and k in ("brawn", "agility"):
                     pen -= 1
                 tot_mod = mod + pen
                 expr = f"1d20{tot_mod:+d}" if tot_mod != 0 else "1d20"
@@ -233,7 +257,7 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
     cb_wound.addItems(["Healthy", "Wounded (-2)", "Critical / Bleeding Out"])
     if s.get("wound_state") in ("Healthy", "Wounded (-2)", "Critical / Bleeding Out"):
         cb_wound.setCurrentText(s["wound_state"])
-    cb_wound.currentTextChanged.connect(lambda v: (s.__setitem__("wound_state", v), host._notify_dirty()))
+    cb_wound.currentTextChanged.connect(lambda v: (s.__setitem__("wound_state", v), _sync_derived(), host._notify_dirty()))
     f_vit.addRow("Wounds", cb_wound)
 
     inf_row = QHBoxLayout()
@@ -254,7 +278,7 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
         return "TURNED (Reanimates next turn!)"
 
     lbl_inf_stage.setText(_inf_desc(int(s.get("infection", 0))))
-    trk_inf.valueChanged.connect(lambda v: (s.__setitem__("infection", v), lbl_inf_stage.setText(_inf_desc(v)), host._notify_dirty()))
+    trk_inf.valueChanged.connect(lambda v: (s.__setitem__("infection", v), lbl_inf_stage.setText(_inf_desc(v)), _sync_derived(), host._notify_dirty()))
     b_grit_inf = QPushButton("Grit")
     b_grit_inf.setFixedWidth(44)
     b_grit_inf.setToolTip("Roll d20 + Grit (11+ resists infection fever)")
@@ -317,6 +341,39 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
     stress_row.addWidget(sp_stress)
     stress_row.addWidget(lbl_stress, 1)
     f_vit.addRow("Stress (0–10)", stress_row)
+
+    # Tactical Ailments (PDF pp. 11-12)
+    ail_list = s.setdefault("ailments", [])
+    ail_grid = QGridLayout()
+    ail_grid.setSpacing(4)
+    ail_defs = (
+        ("Bleeding", "1 auto DMG/round or major task; Clean Bandage / Wits 11+"),
+        ("Poisoned", "Disadv Brawn & Grit; Max HP -3 until cured"),
+        ("Broken Arm", "No 2-handed weapons or heavy objects (Splint w/ Wits 11+)"),
+        ("Broken Leg", "Base Move drops to 2 sq; no Sprint (Splint w/ Wits 11+)"),
+        ("Concussed", "Acts last in initiative; no reactions for 2 rounds"),
+        ("Grappled", "Move 0; no 2H ranged; Brawn/Agility 11+ to break free"),
+    )
+    for idx_a, (aname, atip) in enumerate(ail_defs):
+        chk = QCheckBox(aname)
+        chk.setToolTip(atip)
+        chk.setChecked(aname in ail_list)
+
+        def _make_ail_cb(nm):
+            def _toggled(checked):
+                cur = list(s.get("ailments") or [])
+                if checked and nm not in cur:
+                    cur.append(nm)
+                elif not checked and nm in cur:
+                    cur.remove(nm)
+                s["ailments"] = cur
+                _sync_derived()
+                host._notify_dirty()
+            return _toggled
+
+        chk.toggled.connect(_make_ail_cb(aname))
+        ail_grid.addWidget(chk, idx_a // 2, idx_a % 2)
+    f_vit.addRow("Ailments", ail_grid)
     lay.addWidget(gb_vit)
     _sync_derived()
 
@@ -355,10 +412,26 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
             def _hit():
                 wc = cb_ref.currentText()
                 st_name = CONTAGION_WEAPON_CLASSES.get(wc, {}).get("stat", "Brawn")
-                mod = int(stats.get(st_name.lower(), 0))
-                expr = f"1d20{mod:+d}" if mod != 0 else "1d20"
+                st_key = st_name.lower()
+                mod = int(stats.get(st_key, 0))
+                pen = 0
+                if s.get("wound_state") == "Wounded (-2)":
+                    pen -= 2
+                if st_key == "agility":
+                    if int(s.get("exhaustion", 0)) >= 1:
+                        pen -= 1
+                    if int(s.get("infection", 0)) in (3, 4):
+                        pen -= 2
+                    if 4 <= int(s.get("stress", 0)) <= 6:
+                        pen -= 1
+                else:
+                    if int(s.get("infection", 0)) in (3, 4):
+                        pen -= 1
+                tot_mod = mod + pen
+                expr = f"1d20{tot_mod:+d}" if tot_mod != 0 else "1d20"
                 wnm = ed_ref.text().strip() or wc
-                host.rollRequested.emit(expr, f"{host._char_label()} Hit ({wnm} · {st_name})")
+                pnote = f", pen {pen:+d}" if pen else ""
+                host.rollRequested.emit(expr, f"{host._char_label()} Hit ({wnm} · {st_name}{pnote})")
             return _hit
 
         def _make_dmg(cb_ref, sp_ref, ed_ref):
