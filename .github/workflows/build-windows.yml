@@ -50,13 +50,23 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean InfinityGrid.spec
 
-      - name: Verify bundled EXE contents
+      - name: Verify bundled EXE contents & smoke-test launch
         shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           if (!(Test-Path "dist\InfinityGrid\InfinityGrid.exe")) { throw "InfinityGrid.exe missing!" }
           if (!(Test-Path "dist\InfinityGrid\_internal\rulesets\contagion.json")) { throw "Bundled rulesets missing!" }
           if (!(Test-Path "dist\InfinityGrid\_internal\multiclient\static\index.html")) { throw "Web player static files missing!" }
+          foreach ($pat in @("Qt6Core.dll", "shiboken6*.dll", "pyside6*.dll", "msvcp140.dll", "vcruntime140_1.dll", "qwindows.dll")) {
+            $found = Get-ChildItem -Recurse "dist\InfinityGrid" -Filter $pat
+            if (!$found) { throw "Required Windows DLL missing from bundle: $pat" }
+            Write-Host "Verified DLL:" $found[0].FullName
+          }
           Get-ChildItem -Recurse "dist\InfinityGrid" -Filter "_fast_kernels*.pyd" | ForEach-Object { Write-Host "Bundled Cython binary:" $_.FullName }
+          $proc = Start-Process -FilePath "dist\InfinityGrid\InfinityGrid.exe" -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "InfinityGrid.exe --smoke-test failed with exit code $($proc.ExitCode)!" }
+          Write-Host "InfinityGrid.exe --smoke-test passed!"
 
       - name: Create Portable Windows ZIP
         shell: pwsh

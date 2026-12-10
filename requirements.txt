@@ -1,2 +1,3 @@
 # InfinityGrid Tabletop — Runtime Dependencies
-PySide6>=6.7.0
+# PySide6 6.8 LTS has battle-tested PyInstaller hooks and Windows DLL compatibility.
+PySide6>=6.7.0,<6.9.0
