@@ -26,47 +26,95 @@ _VISION_SERIAL_CACHE = {"key": None, "data": None}
 _RULESET_REF_CACHE = {"key": None, "data": None}
 
 
+def get_gm_live_camera_rect(main_window):
+    """Always return the GM's current live viewport QRectF (for Go-to-GM & live tracking)."""
+    try:
+        return main_window.view_rect()
+    except Exception:
+        return None
+
+
+def get_player_camera_rect(main_window):
+    """Return the active QRectF the Player Screen should display (visible PlayerFrame or live GM view)."""
+    try:
+        frame = getattr(main_window, "frame", None)
+        use_frame = (
+            not getattr(main_window, "mirror", False)
+            and frame is not None
+            and (frame.isVisible() or getattr(main_window, "player_win", None) is not None)
+        )
+        if use_frame:
+            return frame.rect().translated(frame.pos())
+        return main_window.view_rect()
+    except Exception:
+        return None
+
+
+def _resolve_profile_sheet(prof: dict, ruleset: str = "") -> dict:
+    """Extract the active sheet dict from a token profile (supports both legacy `sheet` and `sheets[layout]`)."""
+    if not isinstance(prof, dict):
+        return {}
+    if isinstance(prof.get("sheet"), dict) and prof["sheet"]:
+        return prof["sheet"]
+    sheets = prof.get("sheets")
+    if isinstance(sheets, dict) and sheets:
+        rl = str(ruleset or prof.get("ruleset") or "").lower()
+        for key_hint in ("contagion", "dnd5e", "pf2e", "opr", "brp", "generic"):
+            if key_hint in rl and isinstance(sheets.get(key_hint), dict):
+                return sheets[key_hint]
+        for v in sheets.values():
+            if isinstance(v, dict) and v:
+                return v
+    return {}
+
+
 def compute_state_fingerprint(main_window) -> tuple:
     """Ultra-fast (<0.1 ms) signature to skip full JSON serialization when nothing changed."""
     scene = main_window.scene
-    try:
-        if main_window.mirror or main_window.frame is None:
-            cam_r = main_window.view_rect()
-        else:
-            cam_r = main_window.frame.rect().translated(main_window.frame.pos())
-        cam_sig = (round(cam_r.left(), 1), round(cam_r.top(), 1), round(cam_r.width(), 1), round(cam_r.height(), 1))
-    except Exception:
-        cam_sig = None
+    cam_r = get_player_camera_rect(main_window)
+    cam_sig = (
+        (round(cam_r.left(), 1), round(cam_r.top(), 1), round(cam_r.width(), 1), round(cam_r.height(), 1))
+        if cam_r is not None else None
+    )
 
     undo_idx = main_window.undo.index() if hasattr(main_window, "undo") else 0
-    item_cnt = len(scene.items())
-    # Fast token/door live state tuple (catches in-progress drags before undo command pushes!)
+    chunk_cnt = len(getattr(Atlas.current, "done", ())) if Atlas.current is not None else 0
+    # Fast token/door live state tuple via WeakSet + viewport spatial query (0.3ms instead of scanning 5000+ scene items!)
     dyn_sig = []
     flr = Floors.active
-    for it in scene.items():
-        if isinstance(it, TokenItem) and (getattr(it, "floor", "1F") or "1F") == flr:
-            p = it.pos()
-            sh = it.profile.get("sheet") if isinstance(it.profile, dict) and isinstance(it.profile.get("sheet"), dict) else None
-            sh_sig = None
-            if it.player and sh is not None:
-                sh_sig = (
-                    sh.get("hp_cur"), sh.get("wound_state"), sh.get("infection"),
-                    sh.get("exhaustion"), sh.get("stress"), tuple(sh.get("ailments") or ()),
-                    sh.get("job"), sh.get("primary_weapon"), sh.get("primary_class"), sh.get("primary_mod"),
-                    sh.get("sidearm_weapon"), sh.get("sidearm_class"), sh.get("sidearm_mod"),
-                    sh.get("armor"), tuple((sh.get("stats") or {}).items()),
-                    tuple((sh.get("ammo") or {}).items()),
-                    len((sh.get("grid") or {}).get("items") or ()),
-                    len((sh.get("backpack") or {}).get("items") or ()),
-                )
-            dyn_sig.append((
-                id(it), round(p.x(), 1), round(p.y(), 1),
-                round(float(getattr(it, "facing", 0.0) or 0.0), 1),
-                round(float(getattr(it, "altitude_ft", 0.0) or 0.0), 1),
-                tuple(it.statuses), sh_sig,
-            ))
-        elif isinstance(it, DoorWallItem) and (getattr(it, "floor", "1F") or "1F") == flr:
-            dyn_sig.append((id(it), bool(getattr(it, "is_open", False)), int(getattr(it, "hp_cur", 0) or 0)))
+    for it in list(TokenItem._instances):
+        if it.scene() is not scene or (getattr(it, "floor", "1F") or "1F") != flr:
+            continue
+        p = it.pos()
+        sh = _resolve_profile_sheet(it.profile, getattr(it, "ruleset", "")) or None
+        sh_sig = None
+        if it.player and sh is not None:
+            sh_sig = (
+                sh.get("hp_cur"), sh.get("wound_state"), sh.get("infection"),
+                sh.get("exhaustion"), sh.get("stress"), tuple(sh.get("ailments") or ()),
+                sh.get("job"), sh.get("primary_weapon"), sh.get("primary_class"), sh.get("primary_mod"),
+                sh.get("sidearm_weapon"), sh.get("sidearm_class"), sh.get("sidearm_mod"),
+                sh.get("armor"), tuple((sh.get("stats") or {}).items()),
+                tuple((sh.get("ammo") or {}).items()),
+                len((sh.get("grid") or {}).get("items") or ()),
+                len((sh.get("backpack") or {}).get("items") or ()),
+            )
+        dyn_sig.append((
+            id(it), round(p.x(), 1), round(p.y(), 1),
+            round(float(getattr(it, "facing", 0.0) or 0.0), 1),
+            round(float(getattr(it, "altitude_ft", 0.0) or 0.0), 1),
+            tuple(it.statuses), sh_sig,
+        ))
+    if cam_sig is not None:
+        q_cam = cam_r.adjusted(-120.0, -120.0, 120.0, 120.0)
+        for it in scene.items(q_cam):
+            if (getattr(it, "floor", "1F") or "1F") != flr:
+                continue
+            if isinstance(it, DoorWallItem):
+                dyn_sig.append((id(it), bool(getattr(it, "is_open", False)), int(getattr(it, "hp_cur", 0) or 0)))
+            elif isinstance(it, BuildingItem) and getattr(it, "status_tag", ""):
+                dyn_sig.append((id(it), it.status_tag))
+    item_cnt = chunk_cnt
 
     iso_w = getattr(main_window, "iso_view", None)
     stack = getattr(main_window, "central_stack", None)
@@ -107,7 +155,7 @@ def _path_to_polys(path) -> List[List[List[float]]]:
 def _extract_token_sheet(tok: TokenItem) -> Dict[str, Any]:
     """Extract a clean, ruleset-agnostic character sheet summary (with full Contagion support) for remote browsers."""
     prof = tok.profile if isinstance(tok.profile, dict) else {}
-    sheet = prof.get("sheet") if isinstance(prof.get("sheet"), dict) else {}
+    sheet = _resolve_profile_sheet(prof, getattr(tok, "ruleset", ""))
     layout = str(sheet.get("_layout") or "").lower()
     is_contagion = (layout == "contagion") or ("contagion" in str(tok.ruleset or "").lower())
 
@@ -311,13 +359,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
     active_floor = Floors.active
     fog_on = bool(Vision.fog_on)
 
-    try:
-        if main_window.mirror or main_window.frame is None:
-            cam_r = main_window.view_rect()
-        else:
-            cam_r = main_window.frame.rect().translated(main_window.frame.pos())
-    except Exception:
-        cam_r = None
+    cam_r = get_player_camera_rect(main_window)
     camera = (
         [round(cam_r.left(), 1), round(cam_r.top(), 1), round(cam_r.width(), 1), round(cam_r.height(), 1)]
         if cam_r is not None and cam_r.width() > 1 and cam_r.height() > 1
@@ -367,7 +409,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
             if fog_on and hidden_in_fog(it):
                 continue
             col = it._base_color().name() if hasattr(it, "_base_color") else "#64748b"
-            buildings.append({
+            b_entry = {
                 "id": str(id(it)),
                 "kind": it.kind,
                 "label": it.label,
@@ -379,7 +421,11 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
                 "height_ft": round(float(getattr(it, "height_ft", 0.0) or 0.0), 1),
                 "color": col,
                 "open": bool(getattr(it, "has_player_inside", False)),
-            })
+            }
+            st_tag = str(getattr(it, "status_tag", "") or "")
+            if st_tag:
+                b_entry["status_tag"] = st_tag
+            buildings.append(b_entry)
         elif isinstance(it, DoorWallItem):
             if fog_on and hidden_in_fog(it):
                 continue
@@ -572,6 +618,12 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
     if Pointer.laser and Pointer.dm is not None:
         pointer_out = [round(Pointer.dm.x(), 1), round(Pointer.dm.y(), 1)]
 
+    gm_r = get_gm_live_camera_rect(main_window)
+    gm_camera = (
+        [round(gm_r.left(), 1), round(gm_r.top(), 1), round(gm_r.width(), 1), round(gm_r.height(), 1)]
+        if gm_r is not None and gm_r.width() > 1 and gm_r.height() > 1 else camera
+    )
+
     return {
         "type": "state",
         "meta": {
@@ -593,6 +645,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
             "status_colors": dict(STATUS_COLORS),
         },
         "camera": camera,
+        "gm_camera": gm_camera,
         "terrains": terrains,
         "rivers": world_rivers,
         "roads": roads,

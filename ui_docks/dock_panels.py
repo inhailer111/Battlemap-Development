@@ -491,6 +491,7 @@ class DockPanelsMixin:
         sl.addLayout(row)
 
         self.mirror_chk = QCheckBox("Mirror my view (follow pan/zoom)")
+        self.mirror_chk.setChecked(bool(self.mirror))
         self.mirror_chk.toggled.connect(self.set_mirror)
         sl.addWidget(self.mirror_chk)
         self.frame_chk = QCheckBox("Show cyan player frame on map")
@@ -960,6 +961,8 @@ class DockPanelsMixin:
             )
         if getattr(self, "player_win", None) is not None and hasattr(self.player_win, "refresh_players"):
             self.player_win.refresh_players()
+        if hasattr(self, "contagion_gm_dock") and hasattr(self.contagion_gm_dock, "refresh_party_dashboard"):
+            self.contagion_gm_dock.refresh_party_dashboard()
 
     def listed_token(self, item):
         row = self.token_list.row(item)

@@ -65,6 +65,12 @@ class SessionControllerMixin:
         )
         self._chunk_worker.start()
 
+        self.scene.changed.connect(self.schedule_vision)
+        self.scene.selectionChanged.connect(self.on_selection_changed)
+        self.ready = True
+        self.on_selection_changed()
+        self.schedule_vision()
+
     def _reset_chunk_streamer(self):
         """Invalidate any in-flight or prefetched chunks when switching/resetting worlds."""
         if not hasattr(self, "_chunk_lock"):
@@ -109,11 +115,6 @@ class SessionControllerMixin:
                         for old_k in list(self._chunk_ready.keys())[:100]:
                             self._chunk_ready.pop(old_k, None)
                     self._chunk_ready[key] = specs
-        self.scene.changed.connect(self.schedule_vision)
-        self.scene.selectionChanged.connect(self.on_selection_changed)
-        self.ready = True
-        self.on_selection_changed()
-        self.schedule_vision()
 
     def trigger_ping(self, scene_pt, color="#38bdf8", label=""):
         add_ping(scene_pt, color=color, label=label)
@@ -482,11 +483,15 @@ class SessionControllerMixin:
             others = [sc for sc in QGuiApplication.screens() if sc.name() != mine]
             target = others[0] if others else None
         win.show()
+        win.raise_()
         if target is not None:
             win.windowHandle().setScreen(target)
             win.move(target.geometry().topLeft())
             win.showFullScreen()
+        if hasattr(win, "sync_mirror_state"):
+            win.sync_mirror_state(self.mirror)
         self.ensure_frame()
+        self.sync_player_view()
         QTimer.singleShot(200, self.sync_player_view)
         self.schedule_vision()
 
@@ -500,7 +505,9 @@ class SessionControllerMixin:
         self.refresh_token_geometry()
 
     def set_mirror(self, v):
-        self.mirror = v
+        self.mirror = bool(v)
+        if self.player_win is not None and hasattr(self.player_win, "sync_mirror_state"):
+            self.player_win.sync_mirror_state(self.mirror)
         self.update_frame_visibility()
         self.sync_player_view()
 
@@ -539,7 +546,7 @@ class SessionControllerMixin:
     def match_my_view(self):
         self.ensure_frame()
         self.frame.set_view_rect(self.expand_to_aspect(self.view_rect()))
-        self.sync_player_view()
+        self.sync_player_view(force_follow=True)
 
     def zoom_frame(self, factor):
         self.ensure_frame()
@@ -565,7 +572,12 @@ class SessionControllerMixin:
         toks = [it for it in self.scene.items() if isinstance(it, TokenItem) and it.player]
         self.center_player_on_tokens(toks)
 
-    def sync_player_view(self, fast: bool = False):
+    def sync_player_view(self, fast: bool = False, force_follow: bool = False):
+        bridge = getattr(self, "_multiclient_bridge", None)
+        if bridge is not None and bridge.is_running:
+            bridge.push_camera_realtime(flush=not fast, force_follow=force_follow)
+            if not fast:
+                bridge.push_state_if_changed(force=True)
         if self.player_win is None or getattr(self, "_syncing", False):
             return
         self._syncing = True
@@ -832,6 +844,10 @@ class SessionControllerMixin:
         self.preload_town_core(st, max_radius_ft=700.0, show_wait_cursor=True)
         self.view.set_zoom(JUMP_PX / (20 * UNITS_PER_FT))
         self.view.centerOn(st.x * UNITS_PER_FT, st.y * UNITS_PER_FT)
+        bridge = getattr(self, "_multiclient_bridge", None)
+        if bridge is not None and bridge.is_running:
+            bridge.push_camera_realtime(force=True)
+            bridge.push_state_if_changed(force=True)
         self.queue_full_town_stream(st)
 
     def schedule_detail(self):

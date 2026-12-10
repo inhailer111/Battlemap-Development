@@ -241,6 +241,20 @@ class PlayerWindow(QMainWindow):
         b_party.clicked.connect(self._center_on_party_local)
         lay.addWidget(b_party)
 
+        self.btn_go_gm = QPushButton("Go to GM")
+        self.btn_go_gm.setToolTip("Quickly pan & zoom to the GM's current screen location (G)")
+        self.btn_go_gm.setCursor(Qt.PointingHandCursor)
+        self.btn_go_gm.clicked.connect(self._jump_to_gm_view)
+        lay.addWidget(self.btn_go_gm)
+
+        self.btn_follow_gm = QPushButton("Follow GM")
+        self.btn_follow_gm.setCheckable(True)
+        self.btn_follow_gm.setChecked(bool(getattr(self.main, "mirror", True)))
+        self.btn_follow_gm.setToolTip("Lock player camera to mirror the GM's pan and zoom in real time (F)")
+        self.btn_follow_gm.setCursor(Qt.PointingHandCursor)
+        self.btn_follow_gm.toggled.connect(self._toggle_follow_gm)
+        lay.addWidget(self.btn_follow_gm)
+
         lay.addWidget(self._vsep())
 
         # Quick Dice Bar
@@ -254,7 +268,18 @@ class PlayerWindow(QMainWindow):
 
         lay.addWidget(self._vsep())
 
-        # Drawer Toggle Button
+        # Create Character + Drawer Toggle Buttons
+        self.btn_create_char = QPushButton("+ Character")
+        self.btn_create_char.setToolTip("Create a new character and submit to the GM")
+        self.btn_create_char.setCursor(Qt.PointingHandCursor)
+        self.btn_create_char.setStyleSheet(
+            "QPushButton { background:#1d4ed8; color:#ffffff; border:1px solid #60a5fa; "
+            "border-radius:6px; padding:3px 8px; font-size:11px; font-weight:bold; }"
+            "QPushButton:hover { background:#2563eb; }"
+        )
+        self.btn_create_char.clicked.connect(lambda: self.main.open_character_creator(created_by="player", parent=self))
+        lay.addWidget(self.btn_create_char)
+
         self.btn_drawer = QPushButton("Sheet && Dice ◀")
         self.btn_drawer.setCheckable(True)
         self.btn_drawer.setToolTip("Toggle Player Character Sheet & Dice Drawer (Tab)")
@@ -730,6 +755,34 @@ class PlayerWindow(QMainWindow):
     def _center_on_party_local(self):
         self.main.center_on_party()
 
+    def _jump_to_gm_view(self):
+        """One-click snap/pan to the GM's live screen location (keeps current Follow GM mode)."""
+        rect = self.main.expand_to_aspect(self.main.view_rect())
+        self.main._syncing = True
+        try:
+            if not getattr(self.main, "mirror", False):
+                self.main.ensure_frame()
+                self.main.frame.set_view_rect(rect)
+            self.view.show_rect(rect, fast=False)
+        finally:
+            self.main._syncing = False
+        self.main.schedule_detail()
+
+    def _toggle_follow_gm(self, checked: bool):
+        if hasattr(self.main, "mirror_chk"):
+            if self.main.mirror_chk.isChecked() != checked:
+                self.main.mirror_chk.setChecked(checked)
+        else:
+            self.main.set_mirror(checked)
+        if checked:
+            self.main.sync_player_view(fast=False)
+
+    def sync_mirror_state(self, following: bool):
+        if hasattr(self, "btn_follow_gm"):
+            self.btn_follow_gm.blockSignals(True)
+            self.btn_follow_gm.setChecked(bool(following))
+            self.btn_follow_gm.blockSignals(False)
+
     def _position_overlays(self):
         vw = self.view.width()
         vh = self.view.height()
@@ -769,6 +822,10 @@ class PlayerWindow(QMainWindow):
             self.set_map_tool("ruler" if self.view.player_tool != "ruler" else "pan")
         elif e.key() == Qt.Key_P and not isinstance(self.focusWidget(), (QLineEdit, QTextEdit)):
             self.set_map_tool("ping" if self.view.player_tool != "ping" else "pan")
+        elif e.key() == Qt.Key_G and not isinstance(self.focusWidget(), (QLineEdit, QTextEdit)):
+            self._jump_to_gm_view()
+        elif e.key() == Qt.Key_F and not isinstance(self.focusWidget(), (QLineEdit, QTextEdit)):
+            self.btn_follow_gm.setChecked(not self.btn_follow_gm.isChecked())
         elif e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and not isinstance(self.focusWidget(), (QLineEdit, QTextEdit)):
             dx = {Qt.Key_Left: -80, Qt.Key_Right: 80}.get(e.key(), 0)
             dy = {Qt.Key_Up: -80, Qt.Key_Down: 80}.get(e.key(), 0)

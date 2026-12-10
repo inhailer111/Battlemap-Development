@@ -92,6 +92,6 @@ def check_action_allowed(session: ClientSession, action: str, payload: dict) -> 
         if session.owned_tokens and tok_id not in session.owned_tokens:
             return "You can only move tokens assigned to you by the GM."
         return None
-    if action == "request_state":
+    if action in ("request_state", "jump_to_gm", "get_creator_options", "create_character"):
         return None
     return f"Unknown action: {action}"

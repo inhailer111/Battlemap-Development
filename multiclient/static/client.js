@@ -18,6 +18,7 @@
   const hudFloor = document.getElementById('hud-floor');
   const hudIso = document.getElementById('hud-iso');
   const hudTurn = document.getElementById('hud-turn');
+  const btnGoGm = document.getElementById('btn-go-gm');
   const btnFollow = document.getElementById('btn-follow');
   const toolPan = document.getElementById('tool-pan');
   const toolRuler = document.getElementById('tool-ruler');
@@ -60,6 +61,28 @@
     toastEl.classList.remove('hidden');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 4200);
+  }
+
+  let whisperBannerEl = null;
+  function showWhisperBanner(sender, message) {
+    if (!whisperBannerEl) {
+      whisperBannerEl = document.createElement('div');
+      whisperBannerEl.className = 'whisper-banner hidden';
+      document.body.appendChild(whisperBannerEl);
+    }
+    whisperBannerEl.innerHTML =
+      `<div class="whisper-hdr"><span>🔒 Private Whisper from ${escapeHtml(sender)}</span>` +
+      `<button class="whisper-close" type="button">&times;</button></div>` +
+      `<div class="whisper-body">${escapeHtml(message)}</div>`;
+    whisperBannerEl.classList.remove('hidden');
+    const closeBtn = whisperBannerEl.querySelector('.whisper-close');
+    if (closeBtn) closeBtn.onclick = () => whisperBannerEl.classList.add('hidden');
+    if (rollLog) {
+      const div = document.createElement('div');
+      div.className = 'roll-item whisper-log-item';
+      div.textContent = `🔒 [Whisper from ${sender}]: ${message}`;
+      rollLog.prepend(div);
+    }
   }
 
   function escapeHtml(s) {
@@ -172,9 +195,58 @@
         showToast(msg.summary || 'Dice rolled');
         return;
       }
+      if (msg.type === 'gm_whisper') {
+        showWhisperBanner(msg.sender || 'GM', msg.message || '');
+        return;
+      }
+      if (msg.type === 'creator_options') {
+        creatorOptions = msg.data || null;
+        if (creatorPendingOpen) {
+          creatorPendingOpen = false;
+          renderCreatorModal();
+        }
+        return;
+      }
+      if (msg.type === 'character_result') {
+        if (btnCcSubmit) {
+          btnCcSubmit.disabled = false;
+          btnCcSubmit.textContent = 'Submit to GM for Approval';
+        }
+        if (msg.message) showToast(msg.message);
+        if (msg.status === 'pending' && creatorModal && !creatorModal.classList.contains('hidden')) {
+          closeCreatorModal();
+        }
+        if (msg.status === 'spawned' && msg.token_id) {
+          selectedSheetId = String(msg.token_id);
+          lastSheetsKey = '';
+          renderSheetTab();
+        }
+        return;
+      }
+      if (msg.type === 'gm_camera' && Array.isArray(msg.camera)) {
+        if (state) state.gm_camera = msg.camera;
+        fitCameraRect(msg.camera);
+        scheduleRender();
+        return;
+      }
+      if (msg.type === 'camera' && Array.isArray(msg.camera)) {
+        if (state) {
+          state.camera = msg.camera;
+          if (Array.isArray(msg.gm_camera)) state.gm_camera = msg.gm_camera;
+        }
+        if (msg.force) {
+          followGM = true;
+          btnFollow.classList.add('active');
+        }
+        if (followGM) {
+          fitCameraRect(Array.isArray(msg.gm_camera) ? msg.gm_camera : msg.camera);
+          scheduleRender();
+        }
+        return;
+      }
       if (msg.type === 'state') {
         state = msg;
-        if (followGM && state.camera) fitCameraRect(state.camera);
+        if (followGM && (state.gm_camera || state.camera)) fitCameraRect(state.gm_camera || state.camera);
         syncHud();
         scheduleRender();
       }
@@ -203,7 +275,11 @@
     const sheets = (state && state.sheets) || [];
     if (!sheets.length) {
       sheetSelect.innerHTML = '<option value="">(No player tokens)</option>';
-      sheetBody.innerHTML = '<div class="empty-msg">No player tokens on this floor yet.</div>';
+      sheetBody.innerHTML =
+        '<div class="empty-msg">No player tokens on this floor yet.</div>' +
+        '<button type="button" class="btn-primary cc-empty-cta">+ Create Your Character</button>';
+      const cta = sheetBody.querySelector('.cc-empty-cta');
+      if (cta) cta.addEventListener('click', openCreatorModal);
       return;
     }
     if (!sheets.some(s => s.token_id === selectedSheetId)) {
@@ -640,6 +716,17 @@
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
         ctx.fillText(b.label, b.w * 0.5, b.h * 0.5);
       }
+      if (b.status_tag && b.w * cam.zoom > 34) {
+        if (b.status_tag === 'Looted') {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
+          ctx.fillRect(0, 0, b.w, b.h);
+        }
+        const stCol = b.status_tag === 'Safehouse' ? '#10b981' : (b.status_tag === 'Barricaded' ? '#f59e0b' : (b.status_tag === 'Cleared' ? '#38bdf8' : '#94a3b8'));
+        ctx.fillStyle = stCol;
+        ctx.font = `bold ${Math.max(8, 9 / cam.zoom)}px sans-serif`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillText(String(b.status_tag).toUpperCase(), b.w * 0.5, b.h - 4 / cam.zoom);
+      }
       ctx.restore();
     }
 
@@ -859,10 +946,41 @@
   inpPass.addEventListener('keydown', e => { if (e.key === 'Enter') btnJoin.click(); });
   inpName.addEventListener('keydown', e => { if (e.key === 'Enter') inpPass.focus(); });
 
+  function jumpToGmCamera() {
+    if (state && (state.gm_camera || state.camera)) {
+      fitCameraRect(state.gm_camera || state.camera);
+      scheduleRender();
+    }
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'jump_to_gm' }));
+    }
+  }
+
+  btnGoGm.addEventListener('click', () => {
+    jumpToGmCamera();
+    showToast('Jumped to GM screen location.');
+  });
+
   btnFollow.addEventListener('click', () => {
     followGM = !followGM;
     btnFollow.classList.toggle('active', followGM);
-    if (followGM && state && state.camera) { fitCameraRect(state.camera); render(); }
+    if (followGM) {
+      jumpToGmCamera();
+      showToast('Following GM camera.');
+    } else {
+      showToast("Free Camera — click 'Follow GM' or 'Go to GM' to return.");
+    }
+  });
+
+  window.addEventListener('keydown', e => {
+    if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'g' || e.key === 'G') {
+      jumpToGmCamera();
+      showToast('Jumped to GM screen location.');
+    } else if (e.key === 'f' || e.key === 'F') {
+      btnFollow.click();
+    }
   });
   toolPan.addEventListener('click', () => setTool('pan'));
   toolRuler.addEventListener('click', () => setTool('ruler'));
@@ -874,14 +992,386 @@
   document.getElementById('btn-drawer').addEventListener('click', () => drawer.classList.toggle('hidden'));
   document.getElementById('btn-close-drawer').addEventListener('click', () => drawer.classList.add('hidden'));
 
-  document.querySelectorAll('.tab-btn').forEach(btn => {
+  document.querySelectorAll('.drawer .tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+      if (!target) return;
+      document.querySelectorAll('.drawer .tab-btn').forEach(b => b.classList.toggle('active', b === btn));
       ['sheet', 'feed', 'rules'].forEach(k => {
         document.getElementById(`tab-${k}`).classList.toggle('hidden', k !== target);
       });
     });
+  });
+
+  // ---- Remote Character Creator Modal (LAN / UPnP / Online Relay)
+  const creatorModal = document.getElementById('creator-modal');
+  const ccSystem = document.getElementById('cc-system');
+  const ccName = document.getElementById('cc-name');
+  const ccInitials = document.getElementById('cc-initials');
+  const ccColor = document.getElementById('cc-color');
+  const ccTabGuided = document.getElementById('cc-tab-guided');
+  const ccTabBlank = document.getElementById('cc-tab-blank');
+  const ccGuidedBody = document.getElementById('cc-guided-body');
+  const ccBlankBody = document.getElementById('cc-blank-body');
+  const ccErr = document.getElementById('cc-err');
+  const btnCcSubmit = document.getElementById('btn-cc-submit');
+
+  let creatorOptions = null;
+  let creatorPendingOpen = false;
+  let ccMode = 'guided';
+  let ccManualInitials = false;
+  let ccState = {};
+
+  function autoInitials(name) {
+    const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return '';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+
+  function closeCreatorModal() {
+    creatorModal.classList.add('hidden');
+    ccErr.classList.add('hidden');
+  }
+
+  function openCreatorModal() {
+    if (!ws || ws.readyState !== 1) {
+      showToast('Not connected to session yet.');
+      return;
+    }
+    ccManualInitials = false;
+    ccName.value = (session && session.name) ? session.name : '';
+    ccInitials.value = autoInitials(ccName.value);
+    ccErr.classList.add('hidden');
+    btnCcSubmit.disabled = false;
+    btnCcSubmit.textContent = 'Submit to GM for Approval';
+    if (creatorOptions && creatorOptions.systems && creatorOptions.systems.length) {
+      renderCreatorModal();
+      // Also silently refresh options in case GM switched rulesets
+      ws.send(JSON.stringify({ type: 'get_creator_options' }));
+    } else {
+      creatorPendingOpen = true;
+      creatorModal.classList.remove('hidden');
+      ccGuidedBody.innerHTML = '<div class="empty-msg">Loading TTRPG ruleset options from GM…</div>';
+      ws.send(JSON.stringify({ type: 'get_creator_options' }));
+    }
+  }
+
+  function getSelectedSysEntry() {
+    const list = (creatorOptions && creatorOptions.systems) || [];
+    return list.find(s => s.name === ccSystem.value) || list[0] || { name: 'Contagion', layout: 'contagion', options: {} };
+  }
+
+  function setCreatorMode(mode) {
+    ccMode = mode;
+    ccTabGuided.classList.toggle('active', mode === 'guided');
+    ccTabBlank.classList.toggle('active', mode === 'blank');
+    ccGuidedBody.classList.toggle('hidden', mode !== 'guided');
+    ccBlankBody.classList.toggle('hidden', mode !== 'blank');
+  }
+
+  function renderCreatorModal() {
+    const opts = creatorOptions || { active_system: 'Contagion', systems: [] };
+    const systems = opts.systems || [];
+    const activeSys = (state && state.meta && state.meta.ruleset) || opts.active_system || (systems[0] && systems[0].name) || 'Contagion';
+    ccSystem.innerHTML = systems.map(s =>
+      `<option value="${escapeHtml(s.name)}" ${s.name === activeSys ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
+    ).join('');
+    setCreatorMode('guided');
+    renderCreatorSystemPage();
+    creatorModal.classList.remove('hidden');
+  }
+
+  function initContagionStats(jobObj) {
+    const prim = new Set((jobObj && jobObj.primary_stats) || []);
+    return {
+      brawn: prim.has('brawn') ? 3 : 1,
+      agility: prim.has('agility') ? 3 : 1,
+      wits: prim.has('wits') ? 3 : 1,
+      grit: prim.has('grit') ? 3 : 1,
+    };
+  }
+
+  function renderCreatorSystemPage() {
+    const entry = getSelectedSysEntry();
+    const layout = entry.layout || 'generic';
+    const o = entry.options || {};
+
+    if (layout === 'contagion') {
+      const jobs = o.jobs || [];
+      const backpacks = o.backpacks || ['None', 'Small Daypack (3×3)', 'Hiking Pack (4×4)', 'Military Ruck (6×4 · Brawn +1)'];
+      const curJob = jobs.find(j => j.name === ccState.job) || jobs[0] || { name: 'Survivor', bonus: '', primary_stats: [], tier_locations: [], tier_gear: [], starting_gear: [] };
+      if (ccState._layout !== 'contagion' || !ccState.stats) {
+        ccState = {
+          _layout: 'contagion',
+          job: curJob.name,
+          tier_index: 1,
+          backpack_index: 0,
+          stats: initContagionStats(curJob),
+        };
+      }
+      const activeJob = jobs.find(j => j.name === ccState.job) || curJob;
+      const prim = new Set(activeJob.primary_stats || []);
+      const tIdx = ccState.tier_index ?? 1;
+      const locTxt = (activeJob.tier_locations && activeJob.tier_locations[tIdx]) || 'Unknown';
+      const gearArr = (activeJob.tier_gear && activeJob.tier_gear[tIdx]) || activeJob.starting_gear || [];
+      const gearTxt = gearArr.join(', ') || 'Basic supplies';
+
+      let spent = 0;
+      ['brawn', 'agility', 'wits', 'grit'].forEach(k => {
+        const base = prim.has(k) ? 1 : 0;
+        spent += Math.max(0, (ccState.stats[k] || 0) - base);
+      });
+      const rem = 6 - spent;
+      const br = ccState.stats.brawn || 0;
+      const ag = ccState.stats.agility || 0;
+      const ptsCls = rem === 0 ? '' : (rem > 0 ? 'warn' : 'over');
+
+      ccGuidedBody.innerHTML =
+        `<label class="c-field"><span>Job Background</span>` +
+        `<select id="cc-cg-job">${jobs.map(j => `<option value="${escapeHtml(j.name)}" ${j.name === activeJob.name ? 'selected' : ''}>${escapeHtml(j.name)}</option>`).join('')}</select></label>` +
+        `<div class="cc-preview-box">` +
+        `<div class="cc-preview-perk"><strong>Job Perk:</strong> ${escapeHtml(activeJob.bonus || '—')}</div>` +
+        `<div class="cc-preview-gear"><strong>Start:</strong> ${escapeHtml(locTxt)} &nbsp;|&nbsp; <strong>Gear:</strong> ${escapeHtml(gearTxt)}</div>` +
+        `</div>` +
+        `<label class="c-field"><span>Starting Tier</span><div class="cc-inline-row">` +
+        `<select id="cc-cg-tier">` +
+        ['Tier 1: Poor', 'Tier 2: Standard', 'Tier 3: Prepared', 'Tier 4: Specialist'].map((lbl, i) => `<option value="${i}" ${i === tIdx ? 'selected' : ''}>${lbl}</option>`).join('') +
+        `</select><button id="cc-cg-roll-tier" class="hud-btn" type="button">Roll 1d4</button></div></label>` +
+        `<label class="c-field"><span>Backpack</span><select id="cc-cg-pack">` +
+        backpacks.map((bp, i) => `<option value="${i}" ${i === (ccState.backpack_index || 0) ? 'selected' : ''}>${escapeHtml(bp)}</option>`).join('') +
+        `</select></label>` +
+        `<div class="section-lbl">Core Stats (Job +1 to 2 Primary + 6 Free Pts, Cap +4)</div>` +
+        `<div class="cc-points-bar ${ptsCls}">Free Points Remaining: ${rem} / 6 &nbsp;|&nbsp; Max HP: ${10 + 2 * br} &nbsp;|&nbsp; Move: ${5 + Math.floor(ag / 2)} sq</div>` +
+        `<div class="cc-stat-grid">` +
+        [['brawn', 'Brawn'], ['agility', 'Agility'], ['wits', 'Wits'], ['grit', 'Grit']].map(([k, lb]) =>
+          `<div class="cc-stepper"><span class="cc-stepper-lbl">${lb}${prim.has(k) ? '<small>★+1</small>' : ''}</span>` +
+          `<div class="cc-stepper-ctrl">` +
+          `<button class="cc-step-btn" data-stat="${k}" data-delta="-1" type="button">−</button>` +
+          `<span class="cc-stepper-val">+${ccState.stats[k]}</span>` +
+          `<button class="cc-step-btn" data-stat="${k}" data-delta="1" type="button">+</button>` +
+          `</div></div>`
+        ).join('') +
+        `</div>` +
+        `<button id="cc-cg-reset" class="hud-btn" type="button">Reset to Job Primary (+1/+1) + Balanced 6 Pts</button>`;
+
+      document.getElementById('cc-cg-job').addEventListener('change', e => {
+        ccState.job = e.target.value;
+        const nj = jobs.find(j => j.name === ccState.job) || curJob;
+        ccState.stats = initContagionStats(nj);
+        renderCreatorSystemPage();
+      });
+      document.getElementById('cc-cg-tier').addEventListener('change', e => {
+        ccState.tier_index = parseInt(e.target.value, 10) || 0;
+        renderCreatorSystemPage();
+      });
+      document.getElementById('cc-cg-roll-tier').addEventListener('click', () => {
+        ccState.tier_index = Math.floor(Math.random() * 4);
+        renderCreatorSystemPage();
+      });
+      document.getElementById('cc-cg-pack').addEventListener('change', e => {
+        ccState.backpack_index = parseInt(e.target.value, 10) || 0;
+      });
+      ccGuidedBody.querySelectorAll('.cc-step-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const k = btn.dataset.stat;
+          const d = parseInt(btn.dataset.delta, 10) || 0;
+          ccState.stats[k] = Math.max(0, Math.min(4, (ccState.stats[k] || 0) + d));
+          renderCreatorSystemPage();
+        });
+      });
+      document.getElementById('cc-cg-reset').addEventListener('click', () => {
+        ccState.stats = initContagionStats(activeJob);
+        renderCreatorSystemPage();
+      });
+      return;
+    }
+
+    if (layout === 'dnd5e') {
+      const classes = (o.classes || []).map(c => c.name);
+      const bgs = o.backgrounds || ['Folk Hero'];
+      if (ccState._layout !== 'dnd5e') {
+        ccState = {
+          _layout: 'dnd5e',
+          class_name: classes[0] || 'Fighter',
+          background: bgs[0] || 'Folk Hero',
+          level: 1,
+          abilities: { str: 15, dex: 14, con: 13, int: 12, wis: 10, cha: 8 },
+        };
+      }
+      ccGuidedBody.innerHTML =
+        `<div class="cc-stat-grid">` +
+        `<label class="c-field"><span>Class</span><select id="cc-d5-cls">${(classes.length ? classes : ['Fighter']).map(c => `<option ${c === ccState.class_name ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}</select></label>` +
+        `<label class="c-field"><span>Background</span><select id="cc-d5-bg">${bgs.map(b => `<option ${b === ccState.background ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('')}</select></label>` +
+        `</div>` +
+        `<label class="c-field"><span>Level</span><input id="cc-d5-lvl" type="number" min="1" max="20" value="${ccState.level}" /></label>` +
+        `<div class="section-lbl">Ability Scores</div>` +
+        `<div class="cc-stat-grid-3">` +
+        [['str', 'STR'], ['dex', 'DEX'], ['con', 'CON'], ['int', 'INT'], ['wis', 'WIS'], ['cha', 'CHA']].map(([k, lb]) =>
+          `<label class="c-field"><span>${lb}</span><input type="number" min="3" max="20" data-ab="${k}" value="${ccState.abilities[k]}" /></label>`
+        ).join('') +
+        `</div>` +
+        `<div class="cc-inline-row"><button id="cc-d5-std" class="hud-btn flex-1" type="button">Standard Array (15–8)</button>` +
+        `<button id="cc-d5-roll" class="hud-btn flex-1" type="button">Roll 4d6 Drop Lowest</button></div>`;
+      document.getElementById('cc-d5-cls').addEventListener('change', e => { ccState.class_name = e.target.value; });
+      document.getElementById('cc-d5-bg').addEventListener('change', e => { ccState.background = e.target.value; });
+      document.getElementById('cc-d5-lvl').addEventListener('change', e => { ccState.level = Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)); });
+      ccGuidedBody.querySelectorAll('[data-ab]').forEach(inp => {
+        inp.addEventListener('change', () => { ccState.abilities[inp.dataset.ab] = Math.max(3, Math.min(20, parseInt(inp.value, 10) || 10)); });
+      });
+      document.getElementById('cc-d5-std').addEventListener('click', () => {
+        ccState.abilities = { str: 15, dex: 14, con: 13, int: 12, wis: 10, cha: 8 };
+        renderCreatorSystemPage();
+      });
+      document.getElementById('cc-d5-roll').addEventListener('click', () => {
+        ['str', 'dex', 'con', 'int', 'wis', 'cha'].forEach(k => {
+          const r = [0, 0, 0, 0].map(() => 1 + Math.floor(Math.random() * 6)).sort((a, b) => b - a);
+          ccState.abilities[k] = r[0] + r[1] + r[2];
+        });
+        renderCreatorSystemPage();
+      });
+      return;
+    }
+
+    if (layout === 'opr') {
+      const units = o.unit_types || [];
+      if (ccState._layout !== 'opr') {
+        const u0 = units[0] || { name: 'Infantry Squad', quality: 4, defense: 4, tough: 1, models: 5 };
+        ccState = { _layout: 'opr', preset: u0.name, quality: u0.quality, defense: u0.defense, tough: u0.tough, models: u0.models };
+      }
+      ccGuidedBody.innerHTML =
+        `<label class="c-field"><span>Unit Preset</span><select id="cc-opr-pre">${(units.length ? units : [{ name: 'Unit' }]).map(u => `<option value="${escapeHtml(u.name)}" ${u.name === ccState.preset ? 'selected' : ''}>${escapeHtml(u.name)}</option>`).join('')}</select></label>` +
+        `<div class="cc-stat-grid">` +
+        `<label class="c-field"><span>Quality (+)</span><input id="cc-opr-q" type="number" min="2" max="6" value="${ccState.quality}" /></label>` +
+        `<label class="c-field"><span>Defense (+)</span><input id="cc-opr-d" type="number" min="2" max="6" value="${ccState.defense}" /></label>` +
+        `<label class="c-field"><span>Tough</span><input id="cc-opr-t" type="number" min="1" max="24" value="${ccState.tough}" /></label>` +
+        `<label class="c-field"><span>Models</span><input id="cc-opr-m" type="number" min="1" max="30" value="${ccState.models}" /></label>` +
+        `</div>`;
+      document.getElementById('cc-opr-pre').addEventListener('change', e => {
+        const u = units.find(x => x.name === e.target.value);
+        ccState.preset = e.target.value;
+        if (u) { ccState.quality = u.quality; ccState.defense = u.defense; ccState.tough = u.tough; ccState.models = u.models; }
+        renderCreatorSystemPage();
+      });
+      document.getElementById('cc-opr-q').addEventListener('change', e => { ccState.quality = parseInt(e.target.value, 10) || 4; });
+      document.getElementById('cc-opr-d').addEventListener('change', e => { ccState.defense = parseInt(e.target.value, 10) || 4; });
+      document.getElementById('cc-opr-t').addEventListener('change', e => { ccState.tough = parseInt(e.target.value, 10) || 1; });
+      document.getElementById('cc-opr-m').addEventListener('change', e => { ccState.models = parseInt(e.target.value, 10) || 5; });
+      return;
+    }
+
+    if (layout === 'pf2e') {
+      const ancs = o.ancestries || [{ name: 'Human', hp: 8, speed: 25 }];
+      const clss = o.classes || [{ name: 'Fighter', hp_per_lvl: 10 }];
+      if (ccState._layout !== 'pf2e') {
+        ccState = { _layout: 'pf2e', ancestry: ancs[0].name, class_name: clss[0].name, level: 1, abilities: { str: 3, dex: 1, con: 1, int: 0, wis: 1, cha: 0 } };
+      }
+      const aObj = ancs.find(x => x.name === ccState.ancestry) || ancs[0];
+      const cObj = clss.find(x => x.name === ccState.class_name) || clss[0];
+      const hpPrev = Math.max(1, (aObj.hp || 8) + ccState.level * ((cObj.hp_per_lvl || 10) + (ccState.abilities.con || 0)));
+      ccGuidedBody.innerHTML =
+        `<div class="cc-stat-grid">` +
+        `<label class="c-field"><span>Ancestry</span><select id="cc-pf-anc">${ancs.map(a => `<option ${a.name === ccState.ancestry ? 'selected' : ''}>${escapeHtml(a.name)}</option>`).join('')}</select></label>` +
+        `<label class="c-field"><span>Class</span><select id="cc-pf-cls">${clss.map(c => `<option ${c.name === ccState.class_name ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}</select></label>` +
+        `</div>` +
+        `<label class="c-field"><span>Level</span><input id="cc-pf-lvl" type="number" min="1" max="20" value="${ccState.level}" /></label>` +
+        `<div class="cc-points-bar">Max HP: ${hpPrev} &nbsp;|&nbsp; Speed: ${aObj.speed || 25} ft</div>` +
+        `<div class="cc-stat-grid-3">` +
+        [['str', 'STR'], ['dex', 'DEX'], ['con', 'CON'], ['int', 'INT'], ['wis', 'WIS'], ['cha', 'CHA']].map(([k, lb]) =>
+          `<label class="c-field"><span>${lb}</span><input type="number" min="-1" max="5" data-pf="${k}" value="${ccState.abilities[k]}" /></label>`
+        ).join('') +
+        `</div>`;
+      document.getElementById('cc-pf-anc').addEventListener('change', e => { ccState.ancestry = e.target.value; renderCreatorSystemPage(); });
+      document.getElementById('cc-pf-cls').addEventListener('change', e => { ccState.class_name = e.target.value; renderCreatorSystemPage(); });
+      document.getElementById('cc-pf-lvl').addEventListener('change', e => { ccState.level = Math.max(1, Math.min(20, parseInt(e.target.value, 10) || 1)); renderCreatorSystemPage(); });
+      ccGuidedBody.querySelectorAll('[data-pf]').forEach(inp => {
+        inp.addEventListener('change', () => { ccState.abilities[inp.dataset.pf] = Math.max(-1, Math.min(5, parseInt(inp.value, 10) || 0)); renderCreatorSystemPage(); });
+      });
+      return;
+    }
+
+    if (layout === 'brp') {
+      const occs = (o.occupations || []).map(x => x.name);
+      if (ccState._layout !== 'brp') {
+        ccState = {
+          _layout: 'brp',
+          occupation: occs[0] || 'Private Investigator',
+          characteristics: { str: 50, con: 50, siz: 55, dex: 55, app: 50, int: 60, pow: 55, edu: 65 },
+        };
+      }
+      ccGuidedBody.innerHTML =
+        `<label class="c-field"><span>Occupation</span><select id="cc-brp-occ">${(occs.length ? occs : ['Private Investigator']).map(nm => `<option ${nm === ccState.occupation ? 'selected' : ''}>${escapeHtml(nm)}</option>`).join('')}</select></label>` +
+        `<div class="section-lbl">Characteristics (d100 Scale)</div>` +
+        `<div class="cc-stat-grid-4">` +
+        [['str', 'STR'], ['con', 'CON'], ['siz', 'SIZ'], ['dex', 'DEX'], ['app', 'APP'], ['int', 'INT'], ['pow', 'POW'], ['edu', 'EDU']].map(([k, lb]) =>
+          `<label class="c-field"><span>${lb}</span><input type="number" min="15" max="95" data-brp="${k}" value="${ccState.characteristics[k]}" /></label>`
+        ).join('') +
+        `</div>` +
+        `<button id="cc-brp-roll" class="hud-btn" type="button">Roll Classic BRP (3d6×5 / 2d6+6×5)</button>`;
+      document.getElementById('cc-brp-occ').addEventListener('change', e => { ccState.occupation = e.target.value; });
+      ccGuidedBody.querySelectorAll('[data-brp]').forEach(inp => {
+        inp.addEventListener('change', () => { ccState.characteristics[inp.dataset.brp] = Math.max(15, Math.min(95, parseInt(inp.value, 10) || 50)); });
+      });
+      document.getElementById('cc-brp-roll').addEventListener('click', () => {
+        const d6 = () => 1 + Math.floor(Math.random() * 6);
+        ['str', 'con', 'siz', 'dex', 'app', 'int', 'pow', 'edu'].forEach(k => {
+          ccState.characteristics[k] = (k === 'siz' || k === 'int' || k === 'edu') ? (d6() + d6() + 6) * 5 : (d6() + d6() + d6()) * 5;
+        });
+        renderCreatorSystemPage();
+      });
+      return;
+    }
+
+    // Generic fallback
+    if (ccState._layout !== 'generic') {
+      ccState = { _layout: 'generic', role: 'Hero / Unit', hp_max: 10 };
+    }
+    ccGuidedBody.innerHTML =
+      `<label class="c-field"><span>Class / Role</span><input id="cc-gen-role" type="text" maxlength="40" value="${escapeHtml(ccState.role)}" /></label>` +
+      `<label class="c-field"><span>Max HP / Wounds</span><input id="cc-gen-hp" type="number" min="1" max="999" value="${ccState.hp_max}" /></label>`;
+    document.getElementById('cc-gen-role').addEventListener('input', e => { ccState.role = e.target.value; });
+    document.getElementById('cc-gen-hp').addEventListener('change', e => { ccState.hp_max = Math.max(1, Math.min(999, parseInt(e.target.value, 10) || 10)); });
+  }
+
+  document.getElementById('btn-create-char').addEventListener('click', openCreatorModal);
+  document.getElementById('btn-drawer-new-char').addEventListener('click', openCreatorModal);
+  document.getElementById('btn-close-creator').addEventListener('click', closeCreatorModal);
+  document.getElementById('btn-cc-cancel').addEventListener('click', closeCreatorModal);
+  creatorModal.addEventListener('click', e => { if (e.target === creatorModal) closeCreatorModal(); });
+  ccTabGuided.addEventListener('click', () => setCreatorMode('guided'));
+  ccTabBlank.addEventListener('click', () => setCreatorMode('blank'));
+  ccSystem.addEventListener('change', () => { ccState = {}; renderCreatorSystemPage(); });
+  ccName.addEventListener('input', () => {
+    if (!ccManualInitials) ccInitials.value = autoInitials(ccName.value);
+  });
+  ccInitials.addEventListener('input', () => { ccManualInitials = ccInitials.value.trim().length > 0; });
+
+  btnCcSubmit.addEventListener('click', () => {
+    if (!ws || ws.readyState !== 1) {
+      ccErr.textContent = 'Not connected to the GM session.';
+      ccErr.classList.remove('hidden');
+      return;
+    }
+    const name = ccName.value.trim();
+    if (!name) {
+      ccErr.textContent = 'Please enter a character name.';
+      ccErr.classList.remove('hidden');
+      ccName.focus();
+      return;
+    }
+    ccErr.classList.add('hidden');
+    const payload = Object.assign({}, ccState, {
+      type: 'create_character',
+      ruleset: ccSystem.value,
+      name,
+      initials: ccInitials.value.trim() || autoInitials(name),
+      color: ccColor.value || '#3b82f6',
+      mode: ccMode,
+    });
+    delete payload._layout;
+    btnCcSubmit.disabled = true;
+    btnCcSubmit.textContent = 'Submitting…';
+    ws.send(JSON.stringify(payload));
   });
 
   sheetSelect.addEventListener('change', () => { selectedSheetId = sheetSelect.value; renderSheetTab(); });
@@ -896,11 +1386,34 @@
     if (f && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'roll_dice', formula: f }));
   });
 
+  const WEB_ZOOM_MIN = 3e-5;
+  const WEB_ZOOM_MAX = 8.0;
+
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
-    followGM = false; btnFollow.classList.remove('active');
-    cam.zoom = Math.max(0.08, Math.min(4.0, cam.zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
-    render();
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 32;
+    else if (e.deltaMode === 2) dy *= 320;
+    if (!dy) return;
+    if (followGM) {
+      followGM = false; btnFollow.classList.remove('active');
+      showToast("Free Camera — click 'Follow GM' to re-sync.");
+    }
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const cw = canvas.clientWidth || window.innerWidth;
+    const ch = canvas.clientHeight || window.innerHeight;
+    const before = screenToWorld(sx, sy);
+    const steps = Math.max(-1.5, Math.min(1.5, -dy / 120));
+    const factor = Math.pow(1.18, steps);
+    const nextZoom = Math.max(WEB_ZOOM_MIN, Math.min(WEB_ZOOM_MAX, cam.zoom * factor));
+    if (Math.abs(nextZoom - cam.zoom) > 1e-12) {
+      cam.zoom = nextZoom;
+      cam.cx = before.x - (sx - cw * 0.5) / cam.zoom;
+      cam.cy = before.y - (sy - ch * 0.5) / cam.zoom;
+      scheduleRender();
+    }
   }, { passive: false });
 
   canvas.addEventListener('pointerdown', e => {
@@ -951,7 +1464,7 @@
         }
       }
     }
-    draggingPan = { x: e.clientX, y: e.clientY };
+    draggingPan = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false };
   });
 
   canvas.addEventListener('pointermove', e => {
@@ -962,8 +1475,9 @@
         const d = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         if (lastPinchDist && d > 10) {
           followGM = false; btnFollow.classList.remove('active');
-          cam.zoom = Math.max(0.08, Math.min(4.0, cam.zoom * (d / lastPinchDist)));
-          render();
+          const ratio = Math.max(0.75, Math.min(1.33, d / lastPinchDist));
+          cam.zoom = Math.max(WEB_ZOOM_MIN, Math.min(WEB_ZOOM_MAX, cam.zoom * ratio));
+          scheduleRender();
         }
         lastPinchDist = d;
         return;
@@ -987,9 +1501,21 @@
     }
     if (draggingPan) {
       const dx = e.clientX - draggingPan.x, dy = e.clientY - draggingPan.y;
-      draggingPan = { x: e.clientX, y: e.clientY };
+      const totalMove = Math.hypot(e.clientX - draggingPan.startX, e.clientY - draggingPan.startY);
+      // Require an intentional >=10px drag before detaching Follow GM (prevents accidental 1px click wobbles!)
+      if (!draggingPan.moved && totalMove < 10) {
+        return;
+      }
+      if (!draggingPan.moved) {
+        draggingPan.moved = true;
+        if (followGM) {
+          followGM = false; btnFollow.classList.remove('active');
+          showToast("Free Camera — click 'Follow GM' to re-sync.");
+        }
+      }
+      draggingPan.x = e.clientX;
+      draggingPan.y = e.clientY;
       if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
-        followGM = false; btnFollow.classList.remove('active');
         cam.cx -= dx / cam.zoom; cam.cy -= dy / cam.zoom;
         render();
       }

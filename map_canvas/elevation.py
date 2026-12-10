@@ -19,6 +19,7 @@ try:
         elev_ridged as _cy_elev_ridged,
         elev_smooth_terrace as _cy_elev_smooth_terrace,
         settlement_flatten_factor_fast as _cy_settlement_flatten_factor,
+        eval_grading_blends as _cy_eval_grading_blends,
     )
 except ImportError:
     _cy_elev_vnoise = None
@@ -26,6 +27,7 @@ except ImportError:
     _cy_elev_ridged = None
     _cy_elev_smooth_terrace = None
     _cy_settlement_flatten_factor = None
+    _cy_eval_grading_blends = None
 
 
 DEFAULT_BUILDING_HEIGHT_FT = {
@@ -356,7 +358,9 @@ def collect_grading_context(scene, x0_ft: float, y0_ft: float, x1_ft: float, y1_
                     if maxx < qx0 or minx > qx1 or maxy < qy0 or miny > qy1:
                         continue
                     dx, dy = bx - ax, by - ay
-                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy))
+                    ha = _smooth_grade_ft(ax, ay, world)
+                    hb = _smooth_grade_ft(bx, by, world)
+                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy, ha, hb))
         except Exception:
             pass
 
@@ -387,7 +391,9 @@ def collect_grading_context(scene, x0_ft: float, y0_ft: float, x1_ft: float, y1_
                     if maxx < qx0 or minx > qx1 or maxy < qy0 or miny > qy1:
                         continue
                     dx, dy = bx - ax, by - ay
-                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy))
+                    ha = _smooth_grade_ft(ax, ay, world)
+                    hb = _smooth_grade_ft(bx, by, world)
+                    road_segs.append((ax, ay, dx, dy, dx * dx + dy * dy, hw, minx, maxx, miny, maxy, ha, hb))
             elif isinstance(it, BuildingItem):
                 sbr = it.sceneBoundingRect()
                 bminx = sbr.left() / upf
@@ -419,8 +425,27 @@ def eval_content_aware_ft(x_ft: float, y_ft: float, world=None, ctx: dict = None
     road_segs = ctx["road_segs"] if ctx is not None else ()
     buildings = ctx["buildings"] if ctx is not None else ()
 
-    # 1. Town, building-cluster & road-corridor flattening factor (eliminates harsh cliffs inside towns, keeps gentle hills!)
+    # 1. Town, building-cluster & road-corridor flattening + building pads & road decks (fused Cython path!)
     t_flat = settlement_flatten_factor(x_ft, y_ft, world, settlements=settlements)
+    if _cy_eval_grading_blends is not None and (buildings or road_segs):
+        t_flat, bld_w_max, h_bld, road_w_max, h_road = _cy_eval_grading_blends(
+            x_ft, y_ft, t_flat, buildings, road_segs
+        )
+        h_smooth = _smooth_grade_ft(x_ft, y_ft, world)
+        if t_flat >= 0.999:
+            h = _carve_world_rivers(x_ft, y_ft, h_smooth, getattr(world, "rivers", None) if rivers is None else rivers)
+        elif t_flat <= 0.001:
+            h = _wilderness_raw_ft(x_ft, y_ft, world, rivers=rivers)
+        else:
+            h_wild = _wilderness_raw_ft(x_ft, y_ft, world, rivers=rivers)
+            h_town = _carve_world_rivers(x_ft, y_ft, h_smooth, getattr(world, "rivers", None) if rivers is None else rivers)
+            h = h_wild * (1.0 - t_flat) + h_town * t_flat
+        if bld_w_max > 0.0:
+            h = h * (1.0 - bld_w_max) + h_bld * bld_w_max
+        if road_w_max > 0.0:
+            h = h * (1.0 - road_w_max) + h_road * road_w_max
+        return h + ov
+
     if t_flat < 1.0 and buildings:
         for bminx, bminy, bmaxx, bmaxy, _pad_h, _b in buildings:
             if x_ft < bminx - 110.0 or x_ft > bmaxx + 110.0 or y_ft < bminy - 110.0 or y_ft > bmaxy + 110.0:
@@ -436,7 +461,8 @@ def eval_content_aware_ft(x_ft: float, y_ft: float, world=None, ctx: dict = None
                 if f > t_flat:
                     t_flat = f
     if t_flat < 1.0 and road_segs:
-        for ax, ay, dx, dy, l2, hw, _mnx, _mxx, _mny, _mxy in road_segs:
+        for seg in road_segs:
+            ax, ay, dx, dy, l2, hw = seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]
             corridor_out = hw + 95.0
             if x_ft < (ax if dx >= 0 else ax + dx) - corridor_out or x_ft > (ax + dx if dx >= 0 else ax) + corridor_out:
                 continue
@@ -497,11 +523,12 @@ def eval_content_aware_ft(x_ft: float, y_ft: float, world=None, ctx: dict = None
         road_w_sum = 0.0
         road_h_sum = 0.0
         road_w_max = 0.0
-        for ax, ay, dx, dy, l2, hw, minx, maxx, miny, maxy in road_segs:
+        for seg in road_segs:
+            ax, ay, dx, dy, l2, hw, minx, maxx, miny, maxy = seg[:10]
             if x_ft < minx or x_ft > maxx or y_ft < miny or y_ft > maxy:
                 continue
             if l2 < 1e-6:
-                cx, cy = ax, ay
+                u = 0.0
                 d2 = (x_ft - ax) ** 2 + (y_ft - ay) ** 2
             else:
                 u = ((x_ft - ax) * dx + (y_ft - ay) * dy) / l2
@@ -509,16 +536,14 @@ def eval_content_aware_ft(x_ft: float, y_ft: float, world=None, ctx: dict = None
                     u = 0.0
                 elif u > 1.0:
                     u = 1.0
-                cx = ax + u * dx
-                cy = ay + u * dy
-                d2 = (x_ft - cx) ** 2 + (y_ft - cy) ** 2
+                d2 = (x_ft - (ax + u * dx)) ** 2 + (y_ft - (ay + u * dy)) ** 2
             outer = hw + 20.0
             if d2 >= outer * outer:
                 continue
             d = math.sqrt(d2)
             inner = hw + 2.5
             w = 1.0 if d <= inner else (1.0 - _smoothstep(inner, outer, d))
-            h_c = _smooth_grade_ft(cx, cy, world)
+            h_c = (seg[10] + u * (seg[11] - seg[10])) if len(seg) >= 12 else _smooth_grade_ft(ax + u * dx, ay + u * dy, world)
             road_w_sum += w
             road_h_sum += w * h_c
             if w > road_w_max:
@@ -695,8 +720,8 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
     step_ft = 10.0 if z < 0.35 else 5.0
     pad_u = 280.0 / z
     scene = view.scene() if hasattr(view, "scene") else None
-    scene_cnt = len(scene.items()) if scene is not None else 0
-    cache_sig = (Elevation.version, id(world) if world is not None else 0, Floors.active, scene_cnt)
+    chunk_cnt = len(getattr(world, "done", ())) if world is not None else 0
+    cache_sig = (Elevation.version, id(world) if world is not None else 0, Floors.active, chunk_cnt)
     cache = getattr(view, "_contour_cache", None)
     if cache is not None:
         c_sig, c_z, c_rect, c_pm = cache

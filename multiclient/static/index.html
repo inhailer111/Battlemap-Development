@@ -39,7 +39,8 @@
         <span id="hud-turn" class="pill pill-turn hidden"></span>
       </div>
       <div class="hud-group">
-        <button id="btn-follow" class="hud-btn active" title="Follow GM Camera">Follow GM</button>
+        <button id="btn-go-gm" class="hud-btn" title="Quickly pan &amp; zoom to the GM's current screen location (G)">Go to GM</button>
+        <button id="btn-follow" class="hud-btn active" title="Continuously follow the GM's camera in real time (F)">Follow GM</button>
         <button id="tool-pan" class="hud-btn active">Pan</button>
         <button id="tool-ruler" class="hud-btn" title="Measure distance locally">Ruler</button>
         <button id="tool-ping" class="hud-btn">Ping</button>
@@ -54,12 +55,64 @@
         <button class="hud-btn dice-btn" data-die="1d8">d8</button>
         <button class="hud-btn dice-btn" data-die="1d6">d6</button>
         <button class="hud-btn dice-btn" data-die="1d4">d4</button>
+        <button id="btn-create-char" class="hud-btn hud-btn-accent" title="Create a new character and submit to the GM">+ Character</button>
         <button id="btn-drawer" class="hud-btn">Sheet &amp; Feed ◀</button>
       </div>
     </header>
 
     <!-- Floating Toast -->
     <div id="toast" class="toast hidden"></div>
+
+    <!-- Character Creator Modal (Local LAN / Port-Forward / Relay) -->
+    <div id="creator-modal" class="creator-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="creator-title">
+      <div class="creator-card">
+        <div class="creator-head">
+          <h2 id="creator-title">Create Character</h2>
+          <button id="btn-close-creator" class="hud-btn" type="button">✕</button>
+        </div>
+        <div class="creator-scroll">
+          <div class="creator-group">
+            <div class="section-lbl">TTRPG System &amp; Token Identity</div>
+            <label class="c-field">
+              <span>TTRPG System</span>
+              <select id="cc-system" class="select-box"></select>
+            </label>
+            <div class="cc-id-row">
+              <label class="c-field flex-1">
+                <span>Character Name</span>
+                <input id="cc-name" type="text" maxlength="48" placeholder="Character or Survivor name..." />
+              </label>
+              <label class="c-field cc-init-col">
+                <span>Init</span>
+                <input id="cc-initials" type="text" maxlength="3" placeholder="IN" />
+              </label>
+              <label class="c-field cc-col-col">
+                <span>Color</span>
+                <input id="cc-color" type="color" value="#3b82f6" />
+              </label>
+            </div>
+          </div>
+
+          <div class="cc-mode-tabs">
+            <button id="cc-tab-guided" class="tab-btn active" type="button">Guided Builder</button>
+            <button id="cc-tab-blank" class="tab-btn" type="button">Quick Blank Template</button>
+          </div>
+
+          <div id="cc-guided-body" class="creator-group"></div>
+          <div id="cc-blank-body" class="creator-group hidden">
+            <p class="cc-note">
+              <strong>Quick Blank Character Sheet</strong><br /><br />
+              Skips the guided setup and submits a clean starter sheet for the selected TTRPG using the Name and Token Color above.
+            </p>
+          </div>
+          <div id="cc-err" class="auth-err hidden"></div>
+        </div>
+        <div class="creator-foot">
+          <button id="btn-cc-cancel" class="hud-btn" type="button">Cancel</button>
+          <button id="btn-cc-submit" class="btn-primary cc-submit-btn" type="button">Submit to GM for Approval</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Collapsible Tabbed Side Drawer -->
     <aside id="drawer" class="drawer hidden">
@@ -76,7 +129,10 @@
       <div id="tab-sheet" class="tab-pane">
         <div class="drawer-section">
           <div class="section-lbl">Active Character</div>
-          <select id="sheet-select" class="select-box"></select>
+          <div class="sheet-pick-row">
+            <select id="sheet-select" class="select-box"></select>
+            <button id="btn-drawer-new-char" class="hud-btn hud-btn-accent" title="Create a new character">+ New</button>
+          </div>
         </div>
         <div id="sheet-body" class="sheet-body">
           <div class="empty-msg">No player tokens on the map yet.</div>

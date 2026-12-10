@@ -278,7 +278,7 @@ class RelayServer:
                         for pw in list(room.players.values()):
                             try:
                                 pw.write(frame)
-                                await pw.drain()
+                                await asyncio.wait_for(pw.drain(), timeout=1.5)
                             except Exception:
                                 pass
                 elif mtype == "broadcast_event":
@@ -288,7 +288,7 @@ class RelayServer:
                         for pw in list(room.players.values()):
                             try:
                                 pw.write(frame)
-                                await pw.drain()
+                                await asyncio.wait_for(pw.drain(), timeout=1.5)
                             except Exception:
                                 pass
                 elif mtype == "send_to_client":

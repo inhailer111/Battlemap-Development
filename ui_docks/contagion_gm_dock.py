@@ -15,6 +15,10 @@ from map_canvas.canvas_items import BuildingItem, RoadItem, TokenItem
 from map_canvas.overlays import AddCommand, MoveCommand, RemoveCommand
 from map_canvas.vision import Vision
 from map_canvas.world_assets import Atlas
+from ui_docks.gm_tools import (
+    ContagionCheatSheetWindow, PartySurvivalDashboard,
+    SurvivorGeneratorDialog, WhisperPlayerDialog,
+)
 
 
 SCAVENGE_ZONES = [
@@ -312,6 +316,7 @@ class ContagionGMDock(QDockWidget):
         self._pending_weather = None # (day_ft, night_ft, name)
         self.output_history = []
         self.output_window = None
+        self.cheatsheet_window = None
 
         root = QWidget()
         rlay = QVBoxLayout(root)
@@ -323,10 +328,22 @@ class ContagionGMDock(QDockWidget):
 
         # ---- Tab 1: Tables & Spawner
         self.tabs.addTab(self._build_tables_tab(), "GM Tables")
-        # ---- Tab 2: Private GM Notes
+        # ---- Tab 2: Live Party Survival Dashboard
+        self.party_dashboard = PartySurvivalDashboard(self)
+        self.tabs.addTab(self.party_dashboard, "Party")
+        # ---- Tab 3: Private GM Notes
         self.tabs.addTab(self._build_gm_notes_tab(), "GM Notes")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self.setWidget(root)
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 1 and hasattr(self, "party_dashboard"):
+            self.party_dashboard.refresh()
+
+    def refresh_party_dashboard(self):
+        if hasattr(self, "party_dashboard"):
+            self.party_dashboard.refresh()
 
     def _build_tables_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -389,6 +406,29 @@ class ContagionGMDock(QDockWidget):
         sz_row.addWidget(b_jump_start, 1)
         sz_row.addWidget(b_start_zones, 1)
         lay.addLayout(sz_row)
+
+        # ---- 0b. Quick GM Productivity Bar (NPC Generator, Rules Cheat-Sheet, Private Web Whisper)
+        qtools_row = QHBoxLayout()
+        qtools_row.setSpacing(4)
+        b_npc = QPushButton("NPC Gen")
+        b_npc.setToolTip("Generate a living Contagion survivor NPC (attitude, goal, secret, stats) and spawn on map")
+        b_npc.setStyleSheet("QPushButton { background:#1e293b; border-color:#38bdf8; color:#e0f2fe; font-weight:bold; padding:4px; }")
+        b_npc.clicked.connect(self.open_survivor_generator)
+
+        b_rules = QPushButton("Rules Ref")
+        b_rules.setToolTip("Open searchable Contagion TTRPG GM Quick Reference Cheat-Sheet window")
+        b_rules.setStyleSheet("QPushButton { background:#1e293b; border-color:#f59e0b; color:#fef3c7; font-weight:bold; padding:4px; }")
+        b_rules.clicked.connect(self.open_cheatsheet_window)
+
+        b_whisp = QPushButton("🔒 Whisper")
+        b_whisp.setToolTip("Send a private GM whisper directly to one connected Web Player Client")
+        b_whisp.setStyleSheet("QPushButton { background:#3b0764; border-color:#c084fc; color:#f3e8ff; font-weight:bold; padding:4px; }")
+        b_whisp.clicked.connect(self.open_whisper_dialog)
+
+        qtools_row.addWidget(b_npc, 1)
+        qtools_row.addWidget(b_rules, 1)
+        qtools_row.addWidget(b_whisp, 1)
+        lay.addLayout(qtools_row)
 
         # ---- 1. 2-Step Scavenging & Condition
         gb_scav = QGroupBox("2-Step Scavenging (Loot + Condition)")
@@ -454,9 +494,14 @@ class ContagionGMDock(QDockWidget):
         lay.addWidget(gb_fld)
 
         # ---- 4. 5 Contagion Zombie Archetypes Quick Spawner
-        gb_z = QGroupBox("Spawn Infected (Click to Place at View Center)")
+        gb_z = QGroupBox("Spawn Infected")
         gz = QGridLayout(gb_z)
         gz.setSpacing(4)
+        self.chk_spawn_in_fog = QCheckBox("Spawn outside Party Vision (in fog, 55–90 ft)")
+        self.chk_spawn_in_fog.setToolTip(
+            "Automatically places spawned infected in fogged streets/alleys 55–90 ft from the party instead of view center"
+        )
+        gz.addWidget(self.chk_spawn_in_fog, 0, 0, 1, 2)
         z_defs = [
             ("Shambler", "HP 5 · Spd 2 · Grapple", "#3f6212"),
             ("Runner", "HP 7 · Spd 6 · Ambush", "#9a3412"),
@@ -470,9 +515,9 @@ class ContagionGMDock(QDockWidget):
             bz.setStyleSheet(f"QPushButton {{ background:{zcol}; border-color:#475569; font-weight:bold; padding:4px; }}")
             bz.clicked.connect(lambda _=False, zn=zname: self.spawn_enemies([(zn, 1)]))
             if idx == 4:
-                gz.addWidget(bz, 2, 0, 1, 2)
+                gz.addWidget(bz, 3, 0, 1, 2)
             else:
-                gz.addWidget(bz, idx // 2, idx % 2)
+                gz.addWidget(bz, 1 + idx // 2, idx % 2)
         lay.addWidget(gb_z)
 
         # ---- 5. GM Result Log + Pop Out Separate Window button
@@ -591,6 +636,32 @@ class ContagionGMDock(QDockWidget):
         if self.output_window is not None:
             self.output_window.close()
             self.output_window = None
+        if self.cheatsheet_window is not None:
+            self.cheatsheet_window.close()
+            self.cheatsheet_window = None
+
+    def open_cheatsheet_window(self):
+        if self.cheatsheet_window is None:
+            self.cheatsheet_window = ContagionCheatSheetWindow(self, parent=self.main)
+        self.cheatsheet_window.show()
+        self.cheatsheet_window.raise_()
+        self.cheatsheet_window.activateWindow()
+
+    def open_survivor_generator(self):
+        dlg = SurvivorGeneratorDialog(self, parent=self.main)
+        dlg.exec()
+
+    def open_whisper_dialog(self):
+        bridge = getattr(self.main, "_multiclient_bridge", None)
+        sessions = []
+        if bridge is not None and bridge.is_running:
+            sessions = bridge.server.list_clients()
+        dlg = WhisperPlayerDialog(self, sessions, parent=self.main)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        cid, _lbl, msg = dlg.selected_whisper()
+        if bridge is not None and cid and msg:
+            bridge.send_whisper(cid, msg)
 
     def clear_output(self):
         self.output_history.clear()
@@ -851,16 +922,65 @@ class ContagionGMDock(QDockWidget):
             self._pending_spawn = []
             self.btn_spawn_pending.setEnabled(False)
 
-    def spawn_enemies(self, spawn_list):
-        """Spawn Contagion zombie tokens with full archetype stats near the viewport center."""
+    def _pick_fog_spawn_origin(self):
+        """Find a clean street/alley point 55–100 ft from the party strictly outside Vision.visible and buildings."""
+        scene = self.main.scene
+        flr = Floors.active
+        party = [
+            it for it in scene.items()
+            if isinstance(it, TokenItem) and it.player and (getattr(it, "floor", "1F") or "1F") == flr
+        ]
+        if not party:
+            return None, 0.0
+        px = sum(t.sceneBoundingRect().center().x() for t in party) / len(party)
+        py = sum(t.sceneBoundingRect().center().y() for t in party) / len(party)
+        vis_path = Vision.visible if (Vision.fog_on and not Vision.visible.isEmpty()) else None
+        q_rad = 125.0 * UNITS_PER_FT
+        qrect = QRectF(px - q_rad, py - q_rad, q_rad * 2.0, q_rad * 2.0)
+        b_items = [
+            it for it in scene.items(qrect)
+            if isinstance(it, BuildingItem) and (getattr(it, "floor", "1F") or "1F") == flr
+        ]
+        angles = [2.0 * math.pi * k / 24.0 for k in range(24)]
+        random.shuffle(angles)
+        for dist_ft in (58.0, 72.0, 86.0, 102.0):
+            dist_u = dist_ft * UNITS_PER_FT
+            for ang in angles:
+                cx = round((px + math.cos(ang) * dist_u) / CELL) * CELL
+                cy = round((py + math.sin(ang) * dist_u) / CELL) * CELL
+                pt = QPointF(cx + CELL * 0.5, cy + CELL * 0.5)
+                if vis_path is not None and vis_path.contains(pt):
+                    continue
+                if any(b.contains_scene_point(pt) for b in b_items):
+                    continue
+                return QPointF(cx, cy), dist_ft
+        # Fallback: 75 ft east of party centroid
+        return QPointF(round((px + 75.0 * UNITS_PER_FT) / CELL) * CELL, round(py / CELL) * CELL), 75.0
+
+    def spawn_enemies(self, spawn_list, outside_vision: bool = None):
+        """Spawn Contagion zombie tokens with full archetype stats at view center or hidden in fog outside party vision."""
         enemies = self._enemies_by_name()
-        center = self.main.view.mapToScene(self.main.view.viewport().rect().center())
-        base_x = round(center.x() / CELL) * CELL
-        base_y = round(center.y() / CELL) * CELL
+        use_fog = (
+            bool(outside_vision)
+            if outside_vision is not None
+            else (hasattr(self, "chk_spawn_in_fog") and self.chk_spawn_in_fog.isChecked())
+        )
+        fog_dist_ft = 0.0
+        origin = None
+        if use_fog:
+            origin, fog_dist_ft = self._pick_fog_spawn_origin()
+        if origin is None:
+            center = self.main.view.mapToScene(self.main.view.viewport().rect().center())
+            base_x = round(center.x() / CELL) * CELL
+            base_y = round(center.y() / CELL) * CELL
+        else:
+            base_x, base_y = origin.x(), origin.y()
+
         total_n = sum(max(1, int(cnt)) for _, cnt in spawn_list)
         offsets = spiral_offsets(total_n)
         oi = 0
         created = []
+        flr = Floors.active
         for ename, count in spawn_list:
             e = enemies.get(ename, {"name": ename, "initials": auto_initials(ename), "color": "#ef4444", "size": 1, "hp": 5, "speed_sq": 2, "damage": "2 DMG", "special": ""})
             n_start = self.main.next_number(ename)
@@ -882,12 +1002,19 @@ class ContagionGMDock(QDockWidget):
                     sz, player=False, ruleset="Contagion", category="Infected",
                     profile_name=ename, profile=prof,
                 )
+                tok.floor = flr
                 tok.setPos(QPointF(base_x + dx * CELL * sz, base_y + dy * CELL * sz))
                 created.append(tok)
         if created:
             self.main.undo.push(AddCommand(self.main.scene, created, f"Spawn {len(created)} Infected"))
             self.main.refresh_token_list()
-            self.main.statusBar().showMessage(f"Spawned {len(created)} Contagion infected near view center.")
+            if origin is not None:
+                self.main.statusBar().showMessage(
+                    f"Spawned {len(created)} Contagion infected in fog (~{fog_dist_ft:.0f} ft from party)."
+                )
+            else:
+                self.main.statusBar().showMessage(f"Spawned {len(created)} Contagion infected near view center.")
+        return created
 
     # ------------------------------------------------------------------ Session 0: Starting Zones in Town
     def jump_to_starting_town(self):
@@ -1096,6 +1223,7 @@ class ContagionGMDock(QDockWidget):
                     it.prepareGeometryChange()
                     it.start_zone_job = ""
                     it.start_zone_color = ""
+                    it._refresh_geom_cache()
                     it.setZValue(2)
                     it.update()
             if old_pins:
@@ -1177,6 +1305,7 @@ class ContagionGMDock(QDockWidget):
             matched_b.prepareGeometryChange()
             matched_b.start_zone_job = f"{tok.name} ({short_job})" if tok is not None else short_job
             matched_b.start_zone_color = pin_col
+            matched_b._refresh_geom_cache()
             matched_b.setZValue(3.5)
             matched_b.update()
 

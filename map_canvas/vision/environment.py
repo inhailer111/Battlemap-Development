@@ -172,17 +172,22 @@ def hidden_in_fog(item) -> bool:
         res = iid not in Vision.shown_ids
     elif isinstance(item, (PropItem, DoorWallItem)):
         sbr = item.sceneBoundingRect()
+        # Fast AABB early-out: if completely outside both visible & explored/extra regions, skip building lookup!
+        in_vis_bbox = (not Vision.visible_bbox.isEmpty()) and Vision.visible_bbox.intersects(sbr)
+        if not in_vis_bbox and not Vision.extra_paths:
+            cache[iid] = True
+            return True
         ipos = sbr.center()
         px, py = ipos.x(), ipos.y()
         inside_building = False
         b_list = Vision._active_buildings
-        if b_list is not None:
+        if b_list is not None and len(b_list) <= 96:
             for bx0, by0, bx1, by1, b in b_list:
                 if bx0 <= px <= bx1 and by0 <= py <= by1 and b.contains_scene_point(ipos):
                     inside_building = True
                     if getattr(b, "has_player_inside", False):
                         res = False
-                    elif Vision.visible_bbox.isEmpty() or not Vision.visible_bbox.intersects(sbr):
+                    elif not in_vis_bbox:
                         res = True
                     else:
                         res = not rect_intersects_paths(sbr, Vision.visible_paths)
@@ -195,13 +200,13 @@ def hidden_in_fog(item) -> bool:
                         inside_building = True
                         if getattr(b, "has_player_inside", False):
                             res = False
-                        elif Vision.visible_bbox.isEmpty() or not Vision.visible_bbox.intersects(sbr):
+                        elif not in_vis_bbox:
                             res = True
                         else:
                             res = not rect_intersects_paths(sbr, Vision.visible_paths)
                         break
         if not inside_building:
-            vis_hit = (not Vision.visible_bbox.isEmpty()) and Vision.visible_bbox.intersects(sbr) and rect_intersects_paths(sbr, Vision.visible_paths)
+            vis_hit = in_vis_bbox and rect_intersects_paths(sbr, Vision.visible_paths)
             res = not (vis_hit or rect_intersects_paths(sbr, Vision.extra_paths))
     elif isinstance(item, (StrokeItem, FenceItem)):
         sbr = item.sceneBoundingRect()

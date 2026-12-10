@@ -503,3 +503,135 @@ cpdef double settlement_flatten_factor_fast(double x_ft, double y_ft, object s_l
             if f > best:
                 best = f
     return best
+
+
+cpdef tuple eval_grading_blends(
+    double x_ft, double y_ft, double t_flat_in,
+    object buildings, object road_segs
+):
+    """Fused C evaluation of building-cluster flattening, road-corridor flattening,
+    building-pad grading, and road-deck flattening with interpolated endpoint heights.
+
+    `buildings` entries: (bminx, bminy, bmaxx, bmaxy, pad_h, ...)
+    `road_segs` entries: (ax, ay, dx, dy, l2, hw, minx, maxx, miny, maxy, ha, hb)
+
+    Returns (t_flat, bld_w_max, bld_h, road_w_max, road_h).
+    """
+    cdef double t_flat = t_flat_in
+    cdef double bminx, bminy, bmaxx, bmaxy, pad_h, dx, dy, d, f, w
+    cdef double ax, ay, rdx, rdy, l2, hw, minx, maxx, miny, maxy, ha, hb
+    cdef double corridor_out, corridor_in, x_lo, x_hi, y_lo, y_hi, u, cx, cy, d2, outer, inner
+    cdef double bld_w_sum = 0.0, bld_h_sum = 0.0, bld_w_max = 0.0
+    cdef double road_w_sum = 0.0, road_h_sum = 0.0, road_w_max = 0.0
+    cdef Py_ssize_t i, nb = len(buildings), nr = len(road_segs)
+    cdef tuple tup
+
+    # Single pass over buildings: computes both t_flat (<=110ft) and pad grading (<=14ft)
+    for i in range(nb):
+        tup = <tuple>buildings[i]
+        bminx = <double>tup[0]
+        bminy = <double>tup[1]
+        bmaxx = <double>tup[2]
+        bmaxy = <double>tup[3]
+        if x_ft < bminx - 110.0 or x_ft > bmaxx + 110.0 or y_ft < bminy - 110.0 or y_ft > bmaxy + 110.0:
+            continue
+        if x_ft < bminx:
+            dx = bminx - x_ft
+        elif x_ft > bmaxx:
+            dx = x_ft - bmaxx
+        else:
+            dx = 0.0
+        if y_ft < bminy:
+            dy = bminy - y_ft
+        elif y_ft > bmaxy:
+            dy = y_ft - bmaxy
+        else:
+            dy = 0.0
+        d = hypot(dx, dy)
+        if t_flat < 1.0:
+            if d <= 45.0:
+                t_flat = 1.0
+            elif d < 110.0:
+                f = 1.0 - _smoothstep_c(45.0, 110.0, d)
+                if f > t_flat:
+                    t_flat = f
+        if d < 14.0:
+            pad_h = <double>tup[4]
+            w = 1.0 if d <= 2.0 else (1.0 - _smoothstep_c(2.0, 14.0, d))
+            bld_w_sum += w
+            bld_h_sum += w * pad_h
+            if w > bld_w_max:
+                bld_w_max = w
+
+    # Single pass over road_segs: computes both t_flat corridor and flat road deck height
+    for i in range(nr):
+        tup = <tuple>road_segs[i]
+        ax = <double>tup[0]
+        ay = <double>tup[1]
+        rdx = <double>tup[2]
+        rdy = <double>tup[3]
+        l2 = <double>tup[4]
+        hw = <double>tup[5]
+        minx = <double>tup[6]
+        maxx = <double>tup[7]
+        miny = <double>tup[8]
+        maxy = <double>tup[9]
+        corridor_out = hw + 95.0
+        if rdx >= 0.0:
+            x_lo = ax - corridor_out
+            x_hi = ax + rdx + corridor_out
+        else:
+            x_lo = ax + rdx - corridor_out
+            x_hi = ax + corridor_out
+        if x_ft < x_lo or x_ft > x_hi:
+            continue
+        if rdy >= 0.0:
+            y_lo = ay - corridor_out
+            y_hi = ay + rdy + corridor_out
+        else:
+            y_lo = ay + rdy - corridor_out
+            y_hi = ay + corridor_out
+        if y_ft < y_lo or y_ft > y_hi:
+            continue
+
+        if l2 < 1e-6:
+            u = 0.0
+            d2 = (x_ft - ax) * (x_ft - ax) + (y_ft - ay) * (y_ft - ay)
+        else:
+            u = ((x_ft - ax) * rdx + (y_ft - ay) * rdy) / l2
+            if u < 0.0:
+                u = 0.0
+            elif u > 1.0:
+                u = 1.0
+            cx = ax + u * rdx
+            cy = ay + u * rdy
+            d2 = (x_ft - cx) * (x_ft - cx) + (y_ft - cy) * (y_ft - cy)
+
+        if t_flat < 1.0:
+            corridor_in = hw + 38.0
+            if d2 <= corridor_in * corridor_in:
+                t_flat = 1.0
+            elif d2 < corridor_out * corridor_out:
+                f = 1.0 - _smoothstep_c(corridor_in, corridor_out, sqrt(d2))
+                if f > t_flat:
+                    t_flat = f
+
+        outer = hw + 20.0
+        if d2 < outer * outer:
+            d = sqrt(d2)
+            inner = hw + 2.5
+            w = 1.0 if d <= inner else (1.0 - _smoothstep_c(inner, outer, d))
+            ha = <double>tup[10]
+            hb = <double>tup[11]
+            road_w_sum += w
+            road_h_sum += w * (ha + u * (hb - ha))
+            if w > road_w_max:
+                road_w_max = w
+
+    return (
+        t_flat,
+        bld_w_max,
+        (bld_h_sum / bld_w_sum) if bld_w_sum > 1e-6 else 0.0,
+        road_w_max,
+        (road_h_sum / road_w_sum) if road_w_sum > 1e-6 else 0.0,
+    )

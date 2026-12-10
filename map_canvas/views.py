@@ -1,6 +1,6 @@
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QLineF, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QFrame, QGraphicsView, QInputDialog, QMainWindow, QMenu
 from PySide6.QtSvg import QSvgRenderer
 from core.config import (
@@ -50,6 +50,7 @@ class MapView(QGraphicsView):
         self._erased, self._press_pos = [], {}
         self._calibrating_underlay = None
         self._is_navigating = False
+        self._suppress_view_notify = False
         self._nav_settle_timer = QTimer(self)
         self._nav_settle_timer.setSingleShot(True)
         self._nav_settle_timer.setInterval(110)
@@ -59,7 +60,7 @@ class MapView(QGraphicsView):
         self.setOptimizationFlags(
             QGraphicsView.DontSavePainterState | QGraphicsView.DontAdjustForAntialiasing
         )
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -136,16 +137,28 @@ class MapView(QGraphicsView):
             return QRectF(x0 * g, y0 * g, (x1 - x0 + 1) * g, (y1 - y0 + 1) * g)
         return QRectF(a, b).normalized()
 
-    def zoom(self, factor, center=False):
+    def zoom(self, factor, center=False, vp_pos=None):
         cur = self.transform().m11()
-        f = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor)) / cur
-        if abs(f - 1.0) < 1e-6:
+        new_z = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor))
+        if abs(new_z - cur) < 1e-9 * max(1.0, cur):
             return
         self._begin_dm_fast_nav()
-        if center:
-            self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
-        self.scale(f, f)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        vp_rect = self.viewport().rect()
+        if center or vp_pos is None:
+            vp_qpt = vp_rect.center()
+        else:
+            vp_qpt = QPoint(round(vp_pos.x()), round(vp_pos.y()))
+        scene_pt = self.mapToScene(vp_qpt)
+        dx_px = vp_qpt.x() - vp_rect.width() * 0.5
+        dy_px = vp_qpt.y() - vp_rect.height() * 0.5
+        new_center = QPointF(scene_pt.x() - dx_px / new_z, scene_pt.y() - dy_px / new_z)
+        self._suppress_view_notify = True
+        try:
+            self.setTransformationAnchor(QGraphicsView.NoAnchor)
+            self.setTransform(QTransform.fromScale(new_z, new_z))
+            self.centerOn(new_center)
+        finally:
+            self._suppress_view_notify = False
         self.refresh_level()
 
     def refresh_level(self):
@@ -156,10 +169,15 @@ class MapView(QGraphicsView):
         self.main.on_zoom_changed()
 
     def set_zoom(self, z):
+        z = max(ZOOM_MIN, min(ZOOM_MAX, float(z)))
         c = self.mapToScene(self.viewport().rect().center())
-        self.resetTransform()
-        self.scale(z, z)
-        self.centerOn(c)
+        self._suppress_view_notify = True
+        try:
+            self.setTransformationAnchor(QGraphicsView.NoAnchor)
+            self.setTransform(QTransform.fromScale(z, z))
+            self.centerOn(c)
+        finally:
+            self._suppress_view_notify = False
         self.refresh_level()
 
     def focus_items(self, items):
@@ -245,56 +263,63 @@ class MapView(QGraphicsView):
                 towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "village"})
 
         counties = getattr(w, "counties", []) if scale < 0.0045 else []
-        roads_src = []
-        rivers_src = []
+        macro_hw_path = None
+        macro_riv_path = None
         if draw_macro_lines:
-            for road in getattr(w, "highways", []):
-                pts = road.get("pts", []) if isinstance(road, dict) else []
-                if len(pts) >= 2:
-                    roads_src.append([(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in pts])
-            for riv in getattr(w, "rivers", []):
-                pts = riv.get("pts", []) if isinstance(riv, dict) else []
-                if len(pts) >= 2:
-                    rivers_src.append([(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in pts])
+            mp_cache = getattr(self, "_macro_paths_cache", None)
+            mp_key = (id(w), len(getattr(w, "highways", ())), len(getattr(w, "rivers", ())))
+            if mp_cache is not None and mp_cache[0] == mp_key:
+                macro_hw_path, macro_riv_path = mp_cache[1], mp_cache[2]
+            else:
+                hw_p = QPainterPath()
+                for road in getattr(w, "highways", []):
+                    pts = road.get("pts", []) if isinstance(road, dict) else []
+                    if len(pts) >= 2:
+                        hw_p.moveTo(pts[0][0] * UNITS_PER_FT, pts[0][1] * UNITS_PER_FT)
+                        for px, py in pts[1:]:
+                            hw_p.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
+                riv_p = QPainterPath()
+                for riv in getattr(w, "rivers", []):
+                    pts = riv.get("pts", []) if isinstance(riv, dict) else []
+                    if len(pts) >= 2:
+                        riv_p.moveTo(pts[0][0] * UNITS_PER_FT, pts[0][1] * UNITS_PER_FT)
+                        for px, py in pts[1:]:
+                            riv_p.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
+                macro_hw_path = hw_p if not hw_p.isEmpty() else None
+                macro_riv_path = riv_p if not riv_p.isEmpty() else None
+                self._macro_paths_cache = (mp_key, macro_hw_path, macro_riv_path)
 
-        if not (towns_src or roads_src or rivers_src or counties):
+        if not (towns_src or macro_hw_path is not None or macro_riv_path is not None or counties):
             return
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # 1. Macro highways (only when zoomed out past town detail threshold)
-        for pts in roads_src:
-            path = QPainterPath(QPointF(pts[0][0], pts[0][1]))
-            for px, py in pts[1:]:
-                path.lineTo(px, py)
-
+        # 1. Macro highways (single cached QPainterPath instead of rebuilding 200 paths every frame!)
+        if macro_hw_path is not None:
             border_pen = QPen(QColor("#1e2026"), 4.2)
             border_pen.setCosmetic(True)
             border_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             border_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(border_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+            painter.drawPath(macro_hw_path)
 
             core_pen = QPen(QColor("#64748b"), 2.0)
             core_pen.setCosmetic(True)
             core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             core_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(core_pen)
-            painter.drawPath(path)
+            painter.drawPath(macro_hw_path)
 
-        # 2. Macro rivers
-        if rivers_src:
+        # 2. Macro rivers (single cached QPainterPath)
+        if macro_riv_path is not None:
             river_pen = QPen(QColor("#2576c4"), 2.2)
             river_pen.setCosmetic(True)
             river_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(river_pen)
-            for pts in rivers_src:
-                rpath = QPainterPath(QPointF(pts[0][0], pts[0][1]))
-                for px, py in pts[1:]:
-                    rpath.lineTo(px, py)
-                painter.drawPath(rpath)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(macro_riv_path)
 
         painter.resetTransform()
         vp_rect = self.viewport().rect().adjusted(-140, -50, 140, 50)
@@ -512,14 +537,22 @@ class MapView(QGraphicsView):
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
-        self.main.on_dm_view_changed()
+        if not getattr(self, "_suppress_view_notify", False):
+            self.main.on_dm_view_changed()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.main.on_dm_view_changed()
 
     def wheelEvent(self, e):
-        self.zoom(1.3 if e.angleDelta().y() > 0 else 1 / 1.3)
+        dy = e.angleDelta().y()
+        if dy == 0:
+            dy = e.pixelDelta().y()
+        if dy == 0:
+            e.accept()
+            return
+        steps = max(-1.5, min(1.5, dy / 120.0))
+        self.zoom(1.25 ** steps, vp_pos=e.position())
         e.accept()
 
     def keyPressEvent(self, e):
@@ -694,6 +727,31 @@ class MapView(QGraphicsView):
                     "Roll Breach / Entry Hazard (d20)",
                     lambda: gm.roll_simple_table("location_breaches", f"Breach ({it.label or it.kind})", show_dialog=True),
                 )
+                # Building Status Stamps (Looted / Searched / Barricaded / Safehouse / Cleared)
+                def _stamp_building(tag_val, bld=it):
+                    bld.status_tag = tag_val
+                    bld.update()
+                    self.main.refresh_views()
+                    bridge = getattr(self.main, "_multiclient_bridge", None)
+                    if bridge is not None and bridge.is_running:
+                        bridge.push_state_if_changed(force=True)
+                    bname = bld.label or bld.kind
+                    self.main.statusBar().showMessage(
+                        f"Stamped '{bname}' as {tag_val}." if tag_val else f"Cleared status stamp on '{bname}'."
+                    )
+
+                cur_st = getattr(it, "status_tag", "")
+                menu.addAction(
+                    "Clear 'Looted' Stamp" if cur_st == "Looted" else "✓ Mark as Looted",
+                    lambda: _stamp_building("" if cur_st == "Looted" else "Looted"),
+                )
+                sub_st = menu.addMenu("Mark Building Status")
+                for st_lbl in ("Looted", "Searched", "Barricaded", "Safehouse", "Cleared"):
+                    prefix = "● " if cur_st == st_lbl else ""
+                    sub_st.addAction(f"{prefix}{st_lbl}", lambda _=False, sv=st_lbl: _stamp_building(sv))
+                if cur_st:
+                    sub_st.addSeparator()
+                    sub_st.addAction("Clear Status Stamp", lambda: _stamp_building(""))
             menu.addSeparator()
             if len(sel) >= 1:
                 menu.addAction("Save Selection as Prefab...", self.main.save_selection_as_prefab)
@@ -1119,7 +1177,7 @@ class PlayerView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
         self.setInteractive(False)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.player_tool = "pan"  # "pan", "ruler", "ping"
         self._pan = None
@@ -1162,6 +1220,7 @@ class PlayerView(QGraphicsView):
         self.viewport().setCursor(cur)
 
     def _begin_fast_nav(self):
+        self._mirror_settle_timer.stop()
         if not self._is_navigating:
             self._is_navigating = True
             self.setRenderHint(QPainter.Antialiasing, False)
@@ -1170,6 +1229,8 @@ class PlayerView(QGraphicsView):
             self._nav_sync_timer.start()
 
     def _begin_mirror_fast_nav(self):
+        self._nav_sync_timer.stop()
+        self._nav_settle_timer.stop()
         if not self._is_navigating:
             self._is_navigating = True
             self.setRenderHint(QPainter.Antialiasing, False)
@@ -1181,6 +1242,8 @@ class PlayerView(QGraphicsView):
             self.setRenderHint(QPainter.Antialiasing, True)
             Zoom.tv = self.transform().m11()
             self.main.refresh_token_geometry()
+            if getattr(self.main, "mirror", False):
+                self.main.sync_player_view(fast=False)
             self.viewport().update()
 
     def _emit_navigated(self):
@@ -1237,11 +1300,13 @@ class PlayerView(QGraphicsView):
             return
         if fast:
             self._begin_mirror_fast_nav()
-        s = min(vp.width() / rect.width(), vp.height() / rect.height())
+        s = max(ZOOM_MIN, min(ZOOM_MAX, min(vp.width() / rect.width(), vp.height() / rect.height())))
         cur_s = self.transform().m11()
         if abs(s - cur_s) > 1e-4 * max(1.0, cur_s):
-            self.resetTransform()
-            self.scale(s, s)
+            old_anchor = self.transformationAnchor()
+            self.setTransformationAnchor(QGraphicsView.NoAnchor)
+            self.setTransform(QTransform.fromScale(s, s))
+            self.setTransformationAnchor(old_anchor)
         self.centerOn(rect.center())
         new_z = self.transform().m11()
         old_z = Zoom.tv
@@ -1249,16 +1314,24 @@ class PlayerView(QGraphicsView):
         if not fast and (old_z <= 0.0 or abs(new_z - old_z) / max(old_z, 1e-6) > 0.03):
             self.main.refresh_token_geometry()
 
-    def zoom_by(self, factor, center=False):
+    def zoom_by(self, factor, center=False, vp_pos=None):
         cur = self.transform().m11()
-        f = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor)) / cur
-        if abs(f - 1.0) < 1e-6:
+        new_z = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor))
+        if abs(new_z - cur) < 1e-9 * max(1.0, cur):
             return
         self._begin_fast_nav()
-        if center:
-            self.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
-        self.scale(f, f)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        vp_rect = self.viewport().rect()
+        if center or vp_pos is None:
+            vp_qpt = vp_rect.center()
+        else:
+            vp_qpt = QPoint(round(vp_pos.x()), round(vp_pos.y()))
+        scene_pt = self.mapToScene(vp_qpt)
+        dx_px = vp_qpt.x() - vp_rect.width() * 0.5
+        dy_px = vp_qpt.y() - vp_rect.height() * 0.5
+        new_center = QPointF(scene_pt.x() - dx_px / new_z, scene_pt.y() - dy_px / new_z)
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
+        self.setTransform(QTransform.fromScale(new_z, new_z))
+        self.centerOn(new_center)
         Zoom.tv = self.transform().m11()
 
     def nudge(self, dx, dy):
@@ -1270,8 +1343,12 @@ class PlayerView(QGraphicsView):
     def wheelEvent(self, e):
         dy = e.angleDelta().y()
         if dy == 0:
+            dy = e.pixelDelta().y()
+        if dy == 0:
+            e.accept()
             return
-        self.zoom_by(1.22 if dy > 0 else 1 / 1.22)
+        steps = max(-1.5, min(1.5, dy / 120.0))
+        self.zoom_by(1.22 ** steps, vp_pos=e.position())
         e.accept()
 
     def mousePressEvent(self, e):
@@ -1309,10 +1386,14 @@ class PlayerView(QGraphicsView):
             Ruler.end = snap_point_to_grid(sp) if Snap.on else sp
             self.main.refresh_views()
         elif self._pan is not None:
-            d = pos - self._pan
-            if self._hold_pos is not None and (pos - self._hold_pos).manhattanLength() > 6:
+            if self._hold_pos is not None:
+                if (pos - self._hold_pos).manhattanLength() <= 6:
+                    return
                 self._ping_hold_timer.stop()
                 self._hold_pos = None
+                self._pan = pos
+                return
+            d = pos - self._pan
             if d.x() != 0 or d.y() != 0:
                 self._pan = pos
                 self._begin_fast_nav()

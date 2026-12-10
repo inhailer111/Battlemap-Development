@@ -24,42 +24,66 @@ def update_vision(scene):
     """Recompute player vision polygons, dynamic light cones, and explored fog masks for the active floor."""
     active_floor = Floors.active
     tokens, lights, reveals = [], [], []
+    # O(active tokens) lookup via WeakSet instead of scanning 5,000+ scene buildings/props!
+    for tok in list(TokenItem._instances):
+        if tok.scene() is not scene or (getattr(tok, "floor", "1F") or "1F") != active_floor:
+            continue
+        if tok.player:
+            tokens.append(tok)
+        if getattr(tok, "light_ft", 0) > 0:
+            lights.append(tok)
+    for rev in list(RevealItem._instances):
+        if rev.scene() is scene and (getattr(rev, "floor", "1F") or "1F") == active_floor:
+            reveals.append(rev)
+
+    # Spatial query ONLY the bounding region actually covered by party vision & dynamic lights
+    q_x0, q_y0, q_x1, q_y1 = 1e18, 1e18, -1e18, -1e18
+    for tok in tokens:
+        c = tok.center()
+        r = (vision_range_ft(tok) + 25.0) * UNITS_PER_FT
+        if c.x() - r < q_x0: q_x0 = c.x() - r
+        if c.y() - r < q_y0: q_y0 = c.y() - r
+        if c.x() + r > q_x1: q_x1 = c.x() + r
+        if c.y() + r > q_y1: q_y1 = c.y() + r
+    for ltok in lights:
+        c = ltok.center()
+        r = (float(ltok.light_ft) + 25.0) * UNITS_PER_FT
+        if c.x() - r < q_x0: q_x0 = c.x() - r
+        if c.y() - r < q_y0: q_y0 = c.y() - r
+        if c.x() + r > q_x1: q_x1 = c.x() + r
+        if c.y() + r > q_y1: q_y1 = c.y() + r
+
     active_buildings = []
     wall_candidates = []
     openings = []
-    for it in scene.items():
-        if getattr(it, "floor", "1F") != active_floor:
-            continue
-        if isinstance(it, TokenItem):
-            if it.player:
-                tokens.append(it)
-            if getattr(it, "light_ft", 0) > 0:
-                lights.append(it)
-        elif isinstance(it, BuildingItem):
-            sbr = it.sceneBoundingRect()
-            bx0, by0, bx1, by1 = sbr.left(), sbr.top(), sbr.right(), sbr.bottom()
-            active_buildings.append((bx0, by0, bx1, by1, it))
-            if not it.has_player_inside:
-                wall_candidates.append((bx0, by0, bx1, by1, it))
-        elif isinstance(it, DoorWallItem):
-            if not it.blocks_vision():
-                pos = it.pos()
-                px, py = pos.x(), pos.y()
-                pts = it.pts
-                for i in range(len(pts) - 1):
-                    openings.append((
-                        pts[i].x() + px, pts[i].y() + py,
-                        pts[i + 1].x() + px, pts[i + 1].y() + py,
-                    ))
-            else:
+    if q_x0 < q_x1 and q_y0 < q_y1:
+        near_items = scene.items(QRectF(q_x0, q_y0, q_x1 - q_x0, q_y1 - q_y0))
+        for it in near_items:
+            if (getattr(it, "floor", "1F") or "1F") != active_floor:
+                continue
+            if isinstance(it, BuildingItem):
                 sbr = it.sceneBoundingRect()
-                wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
-        elif isinstance(it, FenceItem):
-            if it.style != "Wood":
-                sbr = it.sceneBoundingRect()
-                wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
-        elif isinstance(it, RevealItem):
-            reveals.append(it)
+                bx0, by0, bx1, by1 = sbr.left(), sbr.top(), sbr.right(), sbr.bottom()
+                active_buildings.append((bx0, by0, bx1, by1, it))
+                if not it.has_player_inside:
+                    wall_candidates.append((bx0, by0, bx1, by1, it))
+            elif isinstance(it, DoorWallItem):
+                if not it.blocks_vision():
+                    pos = it.pos()
+                    px, py = pos.x(), pos.y()
+                    pts = it.pts
+                    for i in range(len(pts) - 1):
+                        openings.append((
+                            pts[i].x() + px, pts[i].y() + py,
+                            pts[i + 1].x() + px, pts[i + 1].y() + py,
+                        ))
+                else:
+                    sbr = it.sceneBoundingRect()
+                    wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
+            elif isinstance(it, FenceItem):
+                if it.style != "Wood":
+                    sbr = it.sceneBoundingRect()
+                    wall_candidates.append((sbr.left(), sbr.top(), sbr.right(), sbr.bottom(), it))
 
     Vision._active_buildings = active_buildings
     Vision.players = len(tokens)

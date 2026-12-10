@@ -284,7 +284,7 @@ class MultiClientServer:
             for cid, w in targets:
                 try:
                     w.write(frame)
-                    await w.drain()
+                    await asyncio.wait_for(w.drain(), timeout=1.5)
                 except Exception:
                     dead.append(cid)
             if dead:
@@ -302,17 +302,25 @@ class MultiClientServer:
             return
         frame = _encode_ws_frame(json.dumps(event_obj).encode("utf-8"), opcode=0x1)
         async def _bcast():
+            dead = []
             with self._lock:
                 targets = [
-                    w for cid, w in self._writers.items()
+                    (cid, w) for cid, w in self._writers.items()
                     if self._sessions.get(cid) and self._sessions[cid].authenticated
                 ]
-            for w in targets:
+            for cid, w in targets:
                 try:
                     w.write(frame)
-                    await w.drain()
+                    await asyncio.wait_for(w.drain(), timeout=1.5)
                 except Exception:
-                    pass
+                    dead.append(cid)
+            if dead:
+                with self._lock:
+                    for cid in dead:
+                        self._writers.pop(cid, None)
+                        self._sessions.pop(cid, None)
+                if callable(self.on_clients_changed):
+                    self.on_clients_changed()
         asyncio.run_coroutine_threadsafe(_bcast(), loop)
 
     # ---- HTTP & WebSocket connection handler

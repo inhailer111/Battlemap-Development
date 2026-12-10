@@ -1,4 +1,5 @@
 import random
+import re
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -628,3 +629,256 @@ class CharacterCreatorDialog(QDialog):
         }
         self.spawn_after = bool(spawn)
         self.accept()
+
+
+# ----------------------------------------------------------------------------- Shared Remote/Local Builders
+
+CONTAGION_BACKPACK_PRESETS = (
+    (False, "None", 4, 4),
+    (True, "Small Daypack (3×3)", 3, 3),
+    (True, "Hiking Pack (4×4)", 4, 4),
+    (True, "Military Ruck (6×4 · Brawn +1)", 6, 4),
+)
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def serialize_creator_options(ruleset_manager) -> dict:
+    """Return compact JSON-serializable character creation metadata for all loaded TTRPG systems."""
+    systems = list(ruleset_manager.get_available_systems())
+    active = ruleset_manager.active_ruleset_name or (systems[0] if systems else "Contagion")
+    sys_entries = []
+    for sys_name in systems:
+        rprof = ruleset_manager.loaded_profiles.get(sys_name) or {}
+        layout = resolve_layout_key(sys_name, rprof)
+        opts = rprof.get("character_options") or {}
+        clean_opts = {}
+        if layout == "contagion":
+            clean_opts["jobs"] = [
+                {
+                    "name": str(j.get("name", "")),
+                    "bonus": str(j.get("bonus", "")),
+                    "primary_stats": list(j.get("primary_stats") or []),
+                    "tier_locations": list(j.get("tier_locations") or []),
+                    "tier_gear": [list(g) for g in (j.get("tier_gear") or [])],
+                    "starting_gear": list(j.get("starting_gear") or []),
+                }
+                for j in (opts.get("jobs") or [])
+            ]
+            clean_opts["backpacks"] = [p[1] for p in CONTAGION_BACKPACK_PRESETS]
+        elif layout == "dnd5e":
+            clean_opts["classes"] = [
+                {
+                    "name": str(c.get("name", "")),
+                    "hit_die": str(c.get("hit_die", "d10")),
+                    "starting_gear": list(c.get("starting_gear") or []),
+                }
+                for c in (opts.get("classes") or [])
+            ]
+            clean_opts["backgrounds"] = [str(b.get("name", "")) for b in (opts.get("backgrounds") or [])]
+        elif layout == "opr":
+            clean_opts["unit_types"] = [
+                {
+                    "name": str(u.get("name", "")),
+                    "quality": int(u.get("quality", 4) or 4),
+                    "defense": int(u.get("defense", 4) or 4),
+                    "tough": int(u.get("tough", 1) or 1),
+                    "models": int(u.get("models", 5) or 5),
+                }
+                for u in (opts.get("unit_types") or [])
+            ]
+        elif layout == "pf2e":
+            clean_opts["ancestries"] = [
+                {
+                    "name": str(a.get("name", "")),
+                    "hp": int(a.get("hp", 8) or 8),
+                    "speed": int(a.get("speed", 25) or 25),
+                }
+                for a in (opts.get("ancestries") or [])
+            ]
+            clean_opts["classes"] = [
+                {
+                    "name": str(c.get("name", "")),
+                    "hp_per_lvl": int(c.get("hp_per_lvl", 10) or 10),
+                    "starting_gear": list(c.get("starting_gear") or []),
+                }
+                for c in (opts.get("classes") or [])
+            ]
+        elif layout == "brp":
+            clean_opts["occupations"] = [
+                {
+                    "name": str(o.get("name", "")),
+                    "starting_gear": list(o.get("starting_gear") or []),
+                }
+                for o in (opts.get("occupations") or [])
+            ]
+        sys_entries.append({
+            "name": sys_name,
+            "layout": layout,
+            "options": clean_opts,
+        })
+    return {
+        "active_system": active,
+        "systems": sys_entries,
+    }
+
+
+def _clamp_int(val, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def build_character_record_from_payload(payload: dict, ruleset_manager, created_by: str = "player") -> dict:
+    """Build a complete, validated CharacterLibrary record from a web/remote player submission."""
+    data = payload if isinstance(payload, dict) else {}
+    systems = list(ruleset_manager.get_available_systems())
+    req_sys = str(data.get("ruleset") or "").strip()
+    sys_name = req_sys if req_sys in systems else (ruleset_manager.active_ruleset_name or (systems[0] if systems else "Contagion"))
+    rprof = ruleset_manager.loaded_profiles.get(sys_name) or {}
+    layout = resolve_layout_key(sys_name, rprof)
+
+    name = str(data.get("name") or "").strip()[:48] or f"New {layout.upper()} Character"
+    initials = str(data.get("initials") or "").strip()[:3] or auto_initials(name)
+    raw_col = str(data.get("color") or "#3b82f6").strip()
+    color = raw_col if _HEX_COLOR_RE.match(raw_col) else "#3b82f6"
+    is_blank = (str(data.get("mode") or "guided").strip().lower() == "blank")
+
+    sheet = make_default_sheet(layout, {"name": name}, name, rprof)
+    sheet["concept"] = name
+    opts = rprof.get("character_options") or {}
+
+    if not is_blank:
+        if layout == "contagion":
+            jobs = opts.get("jobs") or []
+            req_job = str(data.get("job") or "").strip()
+            jobj = next((j for j in jobs if j.get("name") == req_job), jobs[0] if jobs else {})
+            t_idx = _clamp_int(data.get("tier_index", 1), 0, 3, 1)
+            sheet["job"] = jobj.get("name", req_job or "Survivor")
+            sheet["job_perk"] = jobj.get("bonus", "")
+            sheet["starting_tier"] = t_idx + 1
+            raw_stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+            prim = set(jobj.get("primary_stats") or [])
+            stats = {
+                k: _clamp_int(raw_stats.get(k, 3 if k in prim else 1), 0, 4, 1)
+                for k in ("brawn", "agility", "wits", "grit")
+            }
+            sheet["stats"] = stats
+            sheet["hp_cur"] = 10 + 2 * stats["brawn"]
+
+            t_gear = jobj.get("tier_gear") or []
+            gear_list = t_gear[t_idx] if t_idx < len(t_gear) else (jobj.get("starting_gear") or [])
+            t_cond = ("Damaged", "Worn", "Pristine", "Pristine")[t_idx]
+            gitems = []
+            cols = int((sheet.get("grid") or {}).get("cols", 6))
+            rows = int((sheet.get("grid") or {}).get("rows", 4))
+            for idx_g, g in enumerate(gear_list):
+                nm, iw, ih = parse_gear_item(str(g))
+                pos = find_free_slot(gitems, cols, rows, iw, ih)
+                if pos is not None:
+                    gitems.append({
+                        "name": nm, "x": pos[0], "y": pos[1], "w": iw, "h": ih,
+                        "condition": t_cond, "color": ITEM_PALETTE[idx_g % len(ITEM_PALETTE)],
+                    })
+            sheet["grid"]["items"] = gitems
+
+            p_idx = _clamp_int(data.get("backpack_index", 0), 0, len(CONTAGION_BACKPACK_PRESETS) - 1, 0)
+            en, pname, pc, pr = CONTAGION_BACKPACK_PRESETS[p_idx]
+            sheet["backpack"] = {"enabled": en, "preset": pname, "cols": pc, "rows": pr, "items": []}
+
+        elif layout == "dnd5e":
+            classes = opts.get("classes") or []
+            req_cls = str(data.get("class_name") or "").strip()
+            cobj = next((c for c in classes if c.get("name") == req_cls), classes[0] if classes else {})
+            cls_name = cobj.get("name", req_cls or "Fighter")
+            lvl = _clamp_int(data.get("level", 1), 1, 20, 1)
+            raw_ab = data.get("abilities") if isinstance(data.get("abilities"), dict) else {}
+            std = {"str": 15, "dex": 14, "con": 13, "int": 12, "wis": 10, "cha": 8}
+            ab = {k: _clamp_int(raw_ab.get(k, std[k]), 3, 20, std[k]) for k in std}
+            con_mod = (ab["con"] - 10) // 2
+            hd_max = _clamp_int(str(cobj.get("hit_die", "d10")).replace("d", ""), 4, 12, 10)
+            hp_tot = max(1, hd_max + con_mod + (lvl - 1) * max(1, (hd_max // 2 + 1) + con_mod))
+            sheet["class_name"] = cls_name
+            sheet["background"] = str(data.get("background") or "Folk Hero").strip()[:40]
+            sheet["level"] = lvl
+            sheet["prof_bonus"] = 2 + (lvl - 1) // 4
+            sheet["abilities"] = ab
+            sheet["hp_cur"] = hp_tot
+            sheet["hp_max"] = hp_tot
+            sheet["ac"] = 10 + (ab["dex"] - 10) // 2
+            sheet["equipment"] = ", ".join(cobj.get("starting_gear") or [])
+
+        elif layout == "opr":
+            units = opts.get("unit_types") or []
+            req_preset = str(data.get("preset") or "").strip()
+            uobj = next((u for u in units if u.get("name") == req_preset), units[0] if units else {})
+            sheet["preset"] = uobj.get("name", req_preset or "Unit")
+            sheet["quality"] = _clamp_int(data.get("quality", uobj.get("quality", 4)), 2, 6, 4)
+            sheet["defense"] = _clamp_int(data.get("defense", uobj.get("defense", 4)), 2, 6, 4)
+            sheet["tough"] = _clamp_int(data.get("tough", uobj.get("tough", 1)), 1, 24, 1)
+            models = _clamp_int(data.get("models", uobj.get("models", 5)), 1, 30, 5)
+            sheet["models_cur"] = models
+            sheet["models_max"] = models
+            if uobj.get("weapons"):
+                sheet["weapons"] = [dict(wp) for wp in uobj["weapons"]]
+            if uobj.get("special"):
+                sheet["special"] = str(uobj["special"])
+
+        elif layout == "pf2e":
+            ancs = opts.get("ancestries") or []
+            clss = opts.get("classes") or []
+            req_anc = str(data.get("ancestry") or "").strip()
+            req_cls = str(data.get("class_name") or "").strip()
+            aobj = next((x for x in ancs if x.get("name") == req_anc), ancs[0] if ancs else {"name": "Human", "hp": 8, "speed": 25})
+            cobj = next((x for x in clss if x.get("name") == req_cls), clss[0] if clss else {"name": "Fighter", "hp_per_lvl": 10})
+            lvl = _clamp_int(data.get("level", 1), 1, 20, 1)
+            raw_ab = data.get("abilities") if isinstance(data.get("abilities"), dict) else {}
+            defs = {"str": 3, "dex": 1, "con": 1, "int": 0, "wis": 1, "cha": 0}
+            ab = {k: _clamp_int(raw_ab.get(k, defs[k]), -1, 5, defs[k]) for k in defs}
+            hp_tot = max(1, int(aobj.get("hp", 8)) + lvl * (int(cobj.get("hp_per_lvl", 10)) + ab["con"]))
+            sheet["ancestry"] = aobj.get("name", "Human")
+            sheet["class_name"] = cobj.get("name", "Fighter")
+            sheet["level"] = lvl
+            sheet["abilities"] = ab
+            sheet["hp_cur"] = hp_tot
+            sheet["hp_max"] = hp_tot
+            sheet["speed"] = int(aobj.get("speed", 25))
+            sheet["equipment"] = ", ".join(cobj.get("starting_gear") or [])
+
+        elif layout == "brp":
+            occs = opts.get("occupations") or []
+            req_occ = str(data.get("occupation") or "").strip()
+            oobj = next((o for o in occs if o.get("name") == req_occ), occs[0] if occs else {})
+            raw_ch = data.get("characteristics") if isinstance(data.get("characteristics"), dict) else {}
+            defs = {"str": 50, "con": 50, "siz": 55, "dex": 55, "app": 50, "int": 60, "pow": 55, "edu": 65}
+            chars = {k: _clamp_int(raw_ch.get(k, defs[k]), 15, 95, defs[k]) for k in defs}
+            hp_m = max(1, (chars["con"] + chars["siz"]) // 10)
+            mp_m = max(1, chars["pow"] // 5)
+            sheet["occupation"] = oobj.get("name", req_occ or "Investigator")
+            sheet["characteristics"] = chars
+            sheet["hp_cur"] = hp_m
+            sheet["hp_max"] = hp_m
+            sheet["mp_cur"] = mp_m
+            sheet["mp_max"] = mp_m
+            sheet["sanity"] = chars["pow"]
+            sheet["luck"] = (random.randint(1, 6) + random.randint(1, 6) + random.randint(1, 6)) * 5
+            sheet["equipment"] = ", ".join(oobj.get("starting_gear") or [])
+
+        else:
+            sheet["role"] = str(data.get("role") or "Hero / Unit").strip()[:40] or "Hero / Unit"
+            hp_v = _clamp_int(data.get("hp_max", 10), 1, 999, 10)
+            sheet["hp_cur"] = hp_v
+            sheet["hp_max"] = hp_v
+
+    return {
+        "name": name,
+        "initials": initials,
+        "color": color,
+        "image_path": "",
+        "ruleset": sys_name,
+        "layout": layout,
+        "approved": (created_by == "dm"),
+        "created_by": str(created_by or "player"),
+        "sheet": sheet,
+    }

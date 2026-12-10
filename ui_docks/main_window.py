@@ -83,7 +83,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self._left_rail_tb.setStyleSheet("QToolBar { background:#11151d; border:none; border-right:1px solid #232836; padding:0; }")
         self._left_rail_tb.addWidget(self._tool_rail_host)
         self.addToolBar(Qt.LeftToolBarArea, self._left_rail_tb)
-        self.player_win, self.frame, self.mirror = None, None, False
+        self.player_win, self.frame, self.mirror = None, None, True
         self.player_grid, self.ready = True, False
         self.roll_history = []
         self.player_notes = ""
@@ -714,11 +714,21 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             name = LEVELS[level_for_zoom(view.transform().m11())][0]
             self.frame_label.setText(f"Players see {fmt_len(rect.width())} x {fmt_len(rect.height())} "
                                      f"(1 sq = {name}).")
+            if self.mirror:
+                self.mirror = False
+                if hasattr(self, "mirror_chk"):
+                    self.mirror_chk.blockSignals(True)
+                    self.mirror_chk.setChecked(False)
+                    self.mirror_chk.blockSignals(False)
+                if hasattr(self.player_win, "sync_mirror_state"):
+                    self.player_win.sync_mirror_state(False)
+                self.update_frame_visibility()
         finally:
             self._syncing = False
         self.schedule_detail()
-        if self.mirror:
-            self.mirror_chk.setChecked(False)
+        bridge = getattr(self, "_multiclient_bridge", None)
+        if bridge is not None and bridge.is_running:
+            bridge.push_camera_realtime()
 
     def on_dm_view_changed(self):
         if self.ready:
@@ -730,6 +740,9 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
                         t.start()
                 else:
                     self.sync_player_view(fast=True)
+            bridge = getattr(self, "_multiclient_bridge", None)
+            if bridge is not None and bridge.is_running:
+                bridge.push_camera_realtime()
             self.schedule_detail()
 
     def on_zoom_changed(self):
@@ -1330,16 +1343,21 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             profile_name=name,
             profile=profile,
         )
+        tok.floor = Floors.active
         tok.setPos(px, py)
         self.undo.push(AddCommand(self.scene, [tok], f"Spawn {name}"))
         self.refresh_token_list()
         if hasattr(self, "on_scene_changed"):
             self.on_scene_changed()
+        self.schedule_vision()
         if self.player_win is not None:
             self.player_win.refresh_players()
             if tok in self.player_win._player_tokens:
                 idx = self.player_win._player_tokens.index(tok)
                 self.player_win.player_combo.setCurrentIndex(idx)
+        bridge = getattr(self, "_multiclient_bridge", None)
+        if bridge is not None and bridge.is_running:
+            bridge.push_state_if_changed(force=True)
         self.statusBar().showMessage(f"Spawned \"{name}\" ({ruleset}) on map.")
         return tok
 

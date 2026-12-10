@@ -1,5 +1,6 @@
 import math
 import re
+import weakref
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
@@ -164,6 +165,7 @@ class StrokeItem(PlayerSafe, QGraphicsPathItem):
 
 class TokenItem(Snappy, QGraphicsItem):
     snap = True
+    _instances = weakref.WeakSet()
 
     def __init__(self, name, initials, color, size=1, player=False, vision_mod=0,
                  statuses=None, aura_ft=0, aura_color="#3b82f6", image_path="",
@@ -171,6 +173,7 @@ class TokenItem(Snappy, QGraphicsItem):
                  light_ft=0, light_cone=360, facing=0.0, light_color="#fef08a",
                  altitude_ft=0.0):
         super().__init__()
+        TokenItem._instances.add(self)
         self.name, self.initials, self.color, self.size = name, initials, QColor(color), size
         self.player, self.vision_mod = player, vision_mod
         self.statuses = list(statuses) if statuses else []
@@ -275,6 +278,9 @@ class TokenItem(Snappy, QGraphicsItem):
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
+        # Hide non-player infected/NPC tokens at wide state/county macro zoom (party tokens always stay visible!)
+        if not self.player and (Zoom.tv if on_tv else Zoom.dm) < 0.015:
+            return
         if (on_tv and _vision().fog_on and not self.player
                 and not _vision().visible.contains(self.center())):
             return
@@ -452,6 +458,10 @@ class RoadItem(PolyItem):
         self.setBrush(Qt.NoBrush)
 
     def paint(self, p, option, widget=None):
+        on_tv = widget is not None and widget.property("player_view")
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        if cur_z < 0.014:
+            return
         st_color = getattr(self, "_st_color", None)
         if st_color is None:
             st = self._road_style()
@@ -526,6 +536,8 @@ class FenceItem(PolyItem):
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
+        if (Zoom.tv if on_tv else Zoom.dm) < 0.025:
+            return
         if on_tv and hidden_in_fog(self):
             return
         p.setRenderHint(QPainter.Antialiasing)
@@ -633,6 +645,8 @@ class DoorWallItem(QGraphicsPathItem):
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
+        if (Zoom.tv if on_tv else Zoom.dm) < 0.025:
+            return
         if on_tv and hidden_in_fog(self):
             return
         p.setRenderHint(QPainter.Antialiasing)
@@ -662,9 +676,18 @@ class DoorWallItem(QGraphicsPathItem):
             p.drawPath(self.shape())
 
 
+BUILDING_STATUS_STYLES = {
+    "Looted": ("#64748b", "✓ LOOTED", "#cbd5e1"),
+    "Searched": ("#94a3b8", "? SEARCHED", "#e2e8f0"),
+    "Barricaded": ("#f59e0b", "🛡 BARRICADED", "#fef3c7"),
+    "Safehouse": ("#10b981", "★ SAFEHOUSE", "#d1fae5"),
+    "Cleared": ("#38bdf8", "✓ CLEARED", "#e0f2fe"),
+}
+
+
 class BuildingItem(QGraphicsItem):
     def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0, height_ft=0.0,
-                 start_zone_job="", start_zone_color=""):
+                 start_zone_job="", start_zone_color="", status_tag=""):
         super().__init__()
         self.kind, self.w, self.h, self.label = kind, w, h, label
         self.zone = zone or ""
@@ -673,8 +696,10 @@ class BuildingItem(QGraphicsItem):
         self.interior_done = bool(interior_done)
         self.start_zone_job = str(start_zone_job or "")
         self.start_zone_color = str(start_zone_color or "")
+        self.status_tag = str(status_tag or "")
         self.has_player_inside = False
         self.floor = "1F"
+        self._brect = QRectF(-22.0, -22.0, w + 44.0, h + 44.0) if self.start_zone_job else QRectF(-4.0, -4.0, w + 8.0, h + 8.0)
         self.setFlags(ENV_FLAGS)
         self.setZValue(2)
         if abs(self.angle) > 1e-4:
@@ -731,7 +756,7 @@ class BuildingItem(QGraphicsItem):
 
     def _refresh_geom_cache(self):
         w, h = self.w, self.h
-        self._brect = QRectF(-4, -4, w + 8, h + 8)
+        self._brect = QRectF(-22.0, -22.0, w + 44.0, h + 44.0) if self.start_zone_job else QRectF(-4.0, -4.0, w + 8.0, h + 8.0)
         self._r_full = QRectF(0, 0, w, h)
         if w >= h:
             self._r_half1 = QRectF(0, 0, w, h * 0.5)
@@ -754,18 +779,14 @@ class BuildingItem(QGraphicsItem):
             d["start_zone_job"] = self.start_zone_job
             if getattr(self, "start_zone_color", ""):
                 d["start_zone_color"] = self.start_zone_color
+        if getattr(self, "status_tag", ""):
+            d["status_tag"] = self.status_tag
         if getattr(self, "floor", "1F") != "1F":
             d["floor"] = self.floor
         return d
 
     def boundingRect(self):
-        br = getattr(self, "_brect", None)
-        if br is None:
-            self._refresh_geom_cache()
-            br = self._brect
-        if getattr(self, "start_zone_job", ""):
-            return br.adjusted(-18.0, -18.0, 18.0, 18.0)
-        return br
+        return self._brect
 
     def shape(self):
         p = QPainterPath()
@@ -856,12 +877,26 @@ class BuildingItem(QGraphicsItem):
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        # Macro state/county overview LOD cull: sub-pixel buildings are represented by draw_world town footprints
+        if cur_z < 0.014 and (on_tv or not self.start_zone_job):
+            return
         if on_tv and hidden_in_fog(self):
             return
         if not hasattr(self, "_c_base"):
             self._refresh_paint_cache()
         if not hasattr(self, "_r_full"):
             self._refresh_geom_cache()
+
+        # Fast mid-zoom LOD path (town overview 0.014..0.075): 2 Qt calls instead of 14 for ordinary roofs!
+        if cur_z < 0.075 and not self.has_player_inside and not self.start_zone_job and not self.status_tag and not (self.isSelected() and not on_tv):
+            p.fillRect(self._r_full, self._c_base)
+            _, _, wall_def, _, _, _ = _shared_pens()
+            p.setBrush(Qt.NoBrush)
+            p.setPen(wall_def)
+            p.drawRect(self._r_full)
+            return
+
         w, h = self.w, self.h
         wt = p.worldTransform()
         z = max(1e-6, math.hypot(wt.m11(), wt.m12()))
@@ -981,6 +1016,44 @@ class BuildingItem(QGraphicsItem):
                         p.drawText(tbox, Qt.AlignCenter, tag_txt)
                     p.restore()
 
+        # Building Status Stamp (Looted / Searched / Barricaded / Safehouse / Cleared — visible to GM & Players)
+        st_tag = getattr(self, "status_tag", "")
+        if st_tag and st_tag in BUILDING_STATUS_STYLES:
+            st_col_hex, st_txt, st_fg_hex = BUILDING_STATUS_STYLES[st_tag]
+            st_col = QColor(st_col_hex)
+            if st_tag == "Looted":
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(15, 23, 42, 95))
+                p.drawRect(self._r_full)
+            elif st_tag in ("Safehouse", "Barricaded"):
+                accent_pen = QPen(st_col, 3.0)
+                accent_pen.setCosmetic(True)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(accent_pen)
+                p.drawRect(self._r_full)
+            if w * z >= 28.0 and h * z >= 18.0:
+                view_parent = widget.parent() if widget is not None else None
+                if not getattr(view_parent, "_is_navigating", False):
+                    p.save()
+                    p.translate(w * 0.5, h)
+                    if abs(self.angle) > 1e-4:
+                        p.rotate(-self.angle)
+                    inv_z = 1.0 / z
+                    p.scale(inv_z, inv_z)
+                    sf = QFont()
+                    sf.setBold(True)
+                    sf.setPixelSize(9)
+                    p.setFont(sf)
+                    sfm = QFontMetricsF(sf)
+                    tw = sfm.horizontalAdvance(st_txt) + 10.0
+                    sbox = QRectF(-tw * 0.5, -16.0, tw, 14.0)
+                    p.setBrush(QColor(15, 23, 42, 232))
+                    p.setPen(QPen(st_col, 1.3))
+                    p.drawRoundedRect(sbox, 3.5, 3.5)
+                    p.setPen(QColor(st_fg_hex))
+                    p.drawText(sbox, Qt.AlignCenter, st_txt)
+                    p.restore()
+
         if self._r_door is not None and w * z >= 18.0:
             p.setPen(Qt.NoPen)
             p.setBrush(_DOOR_NOTCH_BRUSH)
@@ -1078,6 +1151,10 @@ class PropItem(QGraphicsItem):
 
     def paint(self, p, option, widget=None):
         on_tv = widget is not None and widget.property("player_view")
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        # Fast LOD cull before worldTransform/fog checks: props are sub-pixel below zoom 0.032
+        if cur_z < 0.032:
+            return
         if on_tv and hidden_in_fog(self):
             return
         wt = p.worldTransform()
@@ -1100,9 +1177,12 @@ class PropItem(QGraphicsItem):
 
 
 class RevealItem(TerrainItem):
+    _instances = weakref.WeakSet()
+
     def __init__(self, pts, mode="brush", width_ft=20):
         self._outline = QPainterPath()
         super().__init__(pts, "Grass", mode, width_ft)
+        RevealItem._instances.add(self)
         self.setZValue(-8)
 
     def rebuild(self):
@@ -1199,7 +1279,8 @@ def item_from_dict(d):
     elif t == "building":
         it = BuildingItem(d["kind"], d["w"], d["h"], d.get("label", ""), d.get("interior_done", False),
                           d.get("zone", ""), d.get("angle", 0.0), d.get("height_ft", 0.0),
-                          d.get("start_zone_job", ""), d.get("start_zone_color", ""))
+                          d.get("start_zone_job", ""), d.get("start_zone_color", ""),
+                          d.get("status_tag", ""))
     elif t == "road":
         it = RoadItem([QPointF(x, y) for x, y in d["pts"]], d["style"],
                       d["width_ft"] if "width_ft" in d else d["width"] * 5)
