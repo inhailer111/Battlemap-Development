@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compile optional Cython native kernels (`core/_fast_kernels*.so` / `.pyd`).
+"""Compile optional Cython native kernels (`app/core/_fast_kernels*.so` / `.pyd`).
 
-Run once (or after editing `core/_fast_kernels.pyx`):
-    python build_cython.py
+Run once (or after editing `app/core/_fast_kernels.pyx`):
+    python3 other/build_cython.py
 
 Supports both Linux/macOS (gcc -O3) and Windows (MSVC via setuptools/Cython).
 Set `PORTABLE_BUILD=1` to avoid `-march=native` when building distributable binaries.
@@ -15,11 +15,12 @@ import sys
 import sysconfig
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-PYX = ROOT / "core" / "_fast_kernels.pyx"
-C_FILE = ROOT / "core" / "_fast_kernels.c"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+APP_ROOT = REPO_ROOT / "app"
+PYX = APP_ROOT / "core" / "_fast_kernels.pyx"
+C_FILE = APP_ROOT / "core" / "_fast_kernels.c"
 EXT_SUFFIX = sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if os.name == "nt" else ".so")
-OUT_EXT = ROOT / "core" / f"_fast_kernels{EXT_SUFFIX}"
+OUT_EXT = APP_ROOT / "core" / f"_fast_kernels{EXT_SUFFIX}"
 
 
 def _build_with_setuptools():
@@ -38,7 +39,7 @@ def _build_with_setuptools():
     prev_argv = sys.argv[:]
     prev_cwd = os.getcwd()
     try:
-        os.chdir(ROOT)
+        os.chdir(APP_ROOT)
         sys.argv = [prev_argv[0], "build_ext", "--inplace"]
         setup(
             name="infinitygrid-fast-kernels",
@@ -48,8 +49,7 @@ def _build_with_setuptools():
         sys.argv = prev_argv
         os.chdir(prev_cwd)
 
-    # Clean intermediate build artifacts
-    for cleanup in (C_FILE, ROOT / "build"):
+    for cleanup in (C_FILE, APP_ROOT / "build"):
         try:
             if cleanup.is_dir():
                 shutil.rmtree(cleanup)

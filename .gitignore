@@ -18,10 +18,13 @@ build/
 Output/
 *.egg-info/
 *.spec
-!InfinityGrid.spec
+!windows/InfinityGrid.spec
 core/_fast_kernels.c
 core/_fast_kernels*.so
 core/_fast_kernels*.pyd
+app/core/_fast_kernels.c
+app/core/_fast_kernels*.so
+app/core/_fast_kernels*.pyd
 
 # Source design notes & internal planning docs (not needed at runtime)
 Contagion Notes/
@@ -33,8 +36,14 @@ prefabs/
 maps/
 core/maps/
 core/assets/
+app/characters/
+app/prefabs/
+app/maps/
+app/core/maps/
+app/core/assets/
 categories.json
 core/categories.json
+app/core/categories.json
 
 # OS & editor clutter
 .DS_Store

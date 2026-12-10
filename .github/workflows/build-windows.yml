@@ -26,29 +26,33 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: "requirements-build.txt"
+          cache-dependency-path: |
+            other/requirements.txt
+            windows/requirements-build.txt
 
       - name: Install runtime & build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
+          pip install -r windows/requirements-build.txt
 
       - name: Compile native Windows Cython acceleration kernels
         env:
           PORTABLE_BUILD: "1"
+          PYTHONPATH: app
         run: |
-          python build_cython.py
+          python other/build_cython.py
           python -c "import core._fast_kernels as fk; print('Loaded native Cython kernels:', fk.__file__)"
 
       - name: Generate default bundled assets & prefabs
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: app
         run: |
           python -c "from map_canvas.world_assets import ensure_assets; from core.prefabs import PrefabLibrary; ensure_assets(); PrefabLibrary()"
 
       - name: Build standalone InfinityGrid.exe with PyInstaller
         run: |
-          pyinstaller --noconfirm --clean InfinityGrid.spec
+          pyinstaller --noconfirm --clean --distpath dist --workpath build windows/InfinityGrid.spec
 
       - name: Verify bundled EXE contents & smoke-test launch
         shell: pwsh
@@ -81,7 +85,7 @@ jobs:
             $ref = "${{ github.ref_name }}"
             if ($ref -match '^v?(\d+\.\d+\.\d+)') { $ver = $Matches[1] } else { $ver = "1.0.0" }
           }
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" windows\installer.iss
           if (!(Test-Path "Output\InfinityGrid-Setup.exe")) { throw "InfinityGrid-Setup.exe was not produced!" }
 
       - name: Upload Windows Installer & Portable ZIP artifacts

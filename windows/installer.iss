@@ -13,9 +13,9 @@ DefaultGroupName=InfinityGrid Tabletop
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=Output
+OutputDir=..\Output
 OutputBaseFilename=InfinityGrid-Setup
-SetupIconFile=packaging\infinitygrid.ico
+SetupIconFile=infinitygrid.ico
 UninstallDisplayIcon={app}\InfinityGrid.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -30,7 +30,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "dist\InfinityGrid\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\InfinityGrid\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\InfinityGrid Tabletop"; Filename: "{app}\InfinityGrid.exe"

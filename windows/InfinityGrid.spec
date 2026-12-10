@@ -5,22 +5,27 @@ import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
-ROOT = Path(SPECPATH).resolve()
+WIN_DIR = Path(SPECPATH).resolve()
+REPO_ROOT = WIN_DIR.parent
+APP_ROOT = REPO_ROOT / "app"
+
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
 
 datas = [
-    (str(ROOT / "rulesets"), "rulesets"),
-    (str(ROOT / "multiclient" / "static"), "multiclient/static"),
+    (str(APP_ROOT / "rulesets"), "rulesets"),
+    (str(APP_ROOT / "multiclient" / "static"), "multiclient/static"),
 ]
-if (ROOT / "packaging" / "infinitygrid.ico").exists():
-    datas.append((str(ROOT / "packaging" / "infinitygrid.ico"), "packaging"))
-if (ROOT / "core" / "assets").is_dir():
-    datas.append((str(ROOT / "core" / "assets"), "assets"))
-if (ROOT / "prefabs").is_dir():
-    datas.append((str(ROOT / "prefabs"), "prefabs"))
+if (WIN_DIR / "infinitygrid.ico").exists():
+    datas.append((str(WIN_DIR / "infinitygrid.ico"), "windows"))
+if (APP_ROOT / "core" / "assets").is_dir():
+    datas.append((str(APP_ROOT / "core" / "assets"), "assets"))
+if (APP_ROOT / "prefabs").is_dir():
+    datas.append((str(APP_ROOT / "prefabs"), "prefabs"))
 
 # Collect native Cython accelerator + shiboken6/PySide6 shared DLLs
 binaries = []
-for ext_file in (ROOT / "core").glob("_fast_kernels*"):
+for ext_file in (APP_ROOT / "core").glob("_fast_kernels*"):
     if ext_file.suffix in (".pyd", ".so", ".dylib"):
         binaries.append((str(ext_file), "core"))
 
@@ -97,11 +102,11 @@ excludes = [
     "PySide6.QtDataVisualization",
 ]
 
-icon_path = ROOT / "packaging" / "infinitygrid.ico"
+icon_path = WIN_DIR / "infinitygrid.ico"
 
 a = Analysis(
-    [str(ROOT / "battlemap2.py")],
-    pathex=[str(ROOT)],
+    [str(APP_ROOT / "battlemap2.py")],
+    pathex=[str(APP_ROOT)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

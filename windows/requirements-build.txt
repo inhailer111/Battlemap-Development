@@ -1,5 +1,5 @@
 # InfinityGrid Tabletop — Windows/Desktop Build Dependencies
--r requirements.txt
+-r ../other/requirements.txt
 cython>=3.0.0
 setuptools>=68.0
 pyinstaller>=6.10.0
