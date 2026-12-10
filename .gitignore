@@ -1,5 +1,6 @@
 # Virtual environments
 .venv/
+.venv-build/
 venv/
 env/
 
@@ -14,8 +15,10 @@ __pycache__/
 # Packaging / build outputs
 dist/
 build/
+Output/
 *.egg-info/
 *.spec
+!InfinityGrid.spec
 core/_fast_kernels.c
 core/_fast_kernels*.so
 core/_fast_kernels*.pyd

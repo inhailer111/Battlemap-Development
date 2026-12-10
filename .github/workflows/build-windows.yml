@@ -1,0 +1,93 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements-build.txt"
+
+      - name: Install runtime & build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Compile native Windows Cython acceleration kernels
+        env:
+          PORTABLE_BUILD: "1"
+        run: |
+          python build_cython.py
+          python -c "import core._fast_kernels as fk; print('Loaded native Cython kernels:', fk.__file__)"
+
+      - name: Generate default bundled assets & prefabs
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "from map_canvas.world_assets import ensure_assets; from core.prefabs import PrefabLibrary; ensure_assets(); PrefabLibrary()"
+
+      - name: Build standalone InfinityGrid.exe with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean InfinityGrid.spec
+
+      - name: Verify bundled EXE contents
+        shell: pwsh
+        run: |
+          if (!(Test-Path "dist\InfinityGrid\InfinityGrid.exe")) { throw "InfinityGrid.exe missing!" }
+          if (!(Test-Path "dist\InfinityGrid\_internal\rulesets\contagion.json")) { throw "Bundled rulesets missing!" }
+          if (!(Test-Path "dist\InfinityGrid\_internal\multiclient\static\index.html")) { throw "Web player static files missing!" }
+          Get-ChildItem -Recurse "dist\InfinityGrid" -Filter "_fast_kernels*.pyd" | ForEach-Object { Write-Host "Bundled Cython binary:" $_.FullName }
+
+      - name: Create Portable Windows ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\InfinityGrid\*" -DestinationPath "InfinityGrid-Windows-Portable.zip" -Force
+
+      - name: Build Windows Installer (InfinityGrid-Setup.exe) via Inno Setup
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver) {
+            $ref = "${{ github.ref_name }}"
+            if ($ref -match '^v?(\d+\.\d+\.\d+)') { $ver = $Matches[1] } else { $ver = "1.0.0" }
+          }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer.iss
+          if (!(Test-Path "Output\InfinityGrid-Setup.exe")) { throw "InfinityGrid-Setup.exe was not produced!" }
+
+      - name: Upload Windows Installer & Portable ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: InfinityGrid-Windows
+          path: |
+            Output/InfinityGrid-Setup.exe
+            InfinityGrid-Windows-Portable.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Output/InfinityGrid-Setup.exe
+            InfinityGrid-Windows-Portable.zip
+          generate_release_notes: true

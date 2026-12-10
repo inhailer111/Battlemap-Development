@@ -1,6 +1,7 @@
 import json
 import shutil
 from pathlib import Path
+from core.paths import seed_data_dir
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QMessageBox, QPushButton, QTextEdit,
@@ -8,9 +9,9 @@ from PySide6.QtWidgets import (
 
 # ----------------------------------------------------------------------------- ruleset manager & settings dialog
 class RulesetManager:
-    def __init__(self, rulesets_dir="rulesets"):
-        self.rulesets_dir = Path(rulesets_dir)
-        self.rulesets_dir.mkdir(exist_ok=True)
+    def __init__(self, rulesets_dir=None):
+        self.rulesets_dir = Path(rulesets_dir) if rulesets_dir is not None else seed_data_dir("rulesets")
+        self.rulesets_dir.mkdir(parents=True, exist_ok=True)
         self.loaded_profiles = {}
         self.active_ruleset_name = None
         self.ensure_default_rulesets()

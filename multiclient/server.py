@@ -14,11 +14,12 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
+from core.paths import IS_FROZEN, bundle_path
 from multiclient.protocol import ClientSession, check_action_allowed, verify_password
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR = bundle_path("multiclient", "static") if IS_FROZEN else (Path(__file__).resolve().parent / "static")
 
 
 def _ws_accept_key(key: str) -> str:

@@ -1724,12 +1724,16 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
 
 
 def main():
-    MAPS_DIR.mkdir(exist_ok=True)
+    from core.paths import bundle_path
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
     ensure_assets()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(APP_STYLESHEET)
     app.setApplicationName("InfinityGrid Tabletop")
+    ico = bundle_path("packaging", "infinitygrid.ico")
+    if ico.exists():
+        app.setWindowIcon(QIcon(str(ico)))
     w = MainWindow()
     w.show()
     w.view.centerOn(0, 0)

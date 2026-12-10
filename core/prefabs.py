@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from core.config import CELL, UNITS_PER_FT
+from core.paths import seed_data_dir
 
 
 def _slugify(name: str) -> str:
@@ -125,8 +126,8 @@ def _starter_prefabs() -> Dict[str, dict]:
 class PrefabLibrary:
     """Persistent reusable Prefab / Room Stamp library stored as JSON files in prefabs/."""
 
-    def __init__(self, base_dir: str = "prefabs"):
-        self.base_dir = Path(base_dir)
+    def __init__(self, base_dir: Optional[str] = None):
+        self.base_dir = Path(base_dir) if base_dir is not None else seed_data_dir("prefabs")
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.ensure_starters()
 

@@ -15,6 +15,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from core.paths import IS_FROZEN, data_path, seed_data_dir
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QLineF, QTimer, QSize, QByteArray
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QFontMetricsF, QIcon,
@@ -368,7 +369,11 @@ TERRAIN = {"Grass": "#9cc77a", "Forest": "#3f7d4a", "Water": "#5b9bd5", "Sand": 
            "Farmland": "#cdbb6f", "Scrub": "#c2b280", "Rock": "#8d8d8d", "Snow": "#f1f5f9"}
 
 BASE_DIR = Path(__file__).resolve().parent
-MAPS_DIR, ASSETS_DIR = BASE_DIR / "maps", BASE_DIR / "assets"
+if IS_FROZEN:
+    MAPS_DIR = data_path("maps")
+    ASSETS_DIR = seed_data_dir("assets")
+else:
+    MAPS_DIR, ASSETS_DIR = BASE_DIR / "maps", BASE_DIR / "assets"
 PROPS_DIR, TOKENS_DIR = ASSETS_DIR / "props", ASSETS_DIR / "tokens"
 
 

@@ -5,6 +5,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
+from core.paths import data_path
 
 
 LAYOUT_LABELS = {
@@ -25,8 +26,8 @@ def _slugify(name: str) -> str:
 class CharacterLibrary:
     """Persistent per-TTRPG character roster stored as individual JSON files under characters/<layout>/."""
 
-    def __init__(self, base_dir: str = "characters"):
-        self.base_dir = Path(base_dir)
+    def __init__(self, base_dir: Optional[str] = None):
+        self.base_dir = Path(base_dir) if base_dir is not None else data_path("characters")
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def _dir_for_layout(self, layout: str) -> Path:
