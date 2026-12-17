@@ -172,7 +172,14 @@ class CombatDock(QDockWidget):
     # ------------------------------------------------------------------ Helpers
     def _prune_deleted(self):
         scene = self.main.scene
-        self.combatants = [c for c in self.combatants if c["token"].scene() is scene]
+        alive = []
+        for c in self.combatants:
+            try:
+                if c["token"].scene() is scene:
+                    alive.append(c)
+            except RuntimeError:
+                pass
+        self.combatants = alive
         if not self.combatants:
             self.turn_idx = -1
         elif self.turn_idx >= len(self.combatants):
@@ -193,8 +200,8 @@ class CombatDock(QDockWidget):
         hp_c = s.get("hp_cur", tok.profile.get("hp", 10))
         hp_m = s.get("hp_max", hp_c)
         if layout == "contagion":
-            st = s.get("stats", {})
-            hp_m = 10 + 2 * int(st.get("brawn", 1))
+            st = s.get("stats") if isinstance(s.get("stats"), dict) else {}
+            hp_m = 10 + 2 * int(st.get("brawn", 1) or 0)
         return f"HP {hp_c}/{hp_m}"
 
     def active_turn_summary(self) -> str:
@@ -206,6 +213,7 @@ class CombatDock(QDockWidget):
 
     # ------------------------------------------------------------------ Actions
     def add_tokens(self, tokens):
+        self._prune_deleted()
         existing = {id(c["token"]) for c in self.combatants}
         added = 0
         for tok in tokens:

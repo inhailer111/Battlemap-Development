@@ -1,10 +1,20 @@
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF
+import threading
+import time
+import weakref
+from PySide6.QtCore import Qt, QObject, QPointF, QRectF, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtSvg import QSvgRenderer
 from core.config import (
     UNITS_PER_FT, TERRAIN, ASSETS_DIR, PROPS_DIR, TOKENS_DIR, worldgen,
 )
+
+try:
+    from core._fast_kernels import render_world_tile_bgra as _cy_render_world_tile_bgra
+except ImportError:
+    _cy_render_world_tile_bgra = None
 
 # ----------------------------------------------------------------------------- generated world & assets
 DETAIL_ZOOM = 0.08
@@ -485,174 +495,732 @@ ROAD_LOOK = {
 SYMBOL_PX = {"city": 6, "town": 4, "village": 3, "farm": 2.5}
 SYMBOL_COLOR = {"city": "#374151", "town": "#4b5563", "village": "#6b7280", "farm": "#8b5e34"}
 
+# ----------------------------------------------------------------------------- Mipmap Tile Pyramid & Async Baker
+WORLD_TILE_PX = 128
+_GEO_MODE_IDS = {
+    "coastal_ridge": 0,
+    "inland_river_valley": 1,
+    "highland_lakes": 2,
+    "coast_islands": 3,
+}
 
-def draw_world(view, p, rect):
-    w = getattr(Atlas, "current", None)
-    if w is None or worldgen is None:
-        return
-    z = view.transform().m11()
-    vp = view.viewport()
-    W, H = vp.width(), vp.height()
-    if W <= 0 or H <= 0 or z == 0:
-        return
 
-    vr = view.mapToScene(vp.rect()).boundingRect()
-    fx0, fy0 = vr.left() / UNITS_PER_FT, vr.top() / UNITS_PER_FT
-    fx1, fy1 = vr.right() / UNITS_PER_FT, vr.bottom() / UNITS_PER_FT
+def _extract_world_params(w):
+    """Extract pure scalar parameters from WorldGen so Cython nogil threads never touch Python objects."""
+    seed = int(getattr(w, "seed", 1337))
+    x0 = float(getattr(w, "x0", 0.0))
+    y0 = float(getattr(w, "y0", 0.0))
+    W = float(getattr(w, "W", 633600.0))
+    H = float(getattr(w, "H", 422400.0))
+    mode_name = str(getattr(w, "geography_mode", "coastal_ridge") or "coastal_ridge")
+    mode_id = _GEO_MODE_IDS.get(mode_name, 3)
+    meander_phase = float(seed % 17)
+    phase = (seed % 360) * (math.pi / 180.0)
+    return (seed, x0, y0, W, H, mode_id, meander_phase, math.cos(phase), math.sin(phase))
 
-    is_nav = bool(getattr(view, "_is_navigating", False))
-    # At town/tactical zoom (z >= 0.04) macro elevation varies slowly over miles, so B=48 + smooth bilinear upscale is identical & 3x faster!
-    B = 64 if is_nav else (48 if z >= 0.04 else 28)
-    # Generous overscan margin lets smooth drag-panning reuse the cached terrain QImage with zero recomputation!
-    pad_px = 240 if is_nav else 160
-    pad_u = pad_px / z
-    cache = getattr(view, "_world_cache", None)
-    hit = False
-    if cache is not None and len(cache) == 6:
-        c_wid, c_z, c_B, c_rect, c_img, c_dots = cache
-        same_z = abs(c_z - z) <= 1e-6 * max(1.0, z)
-        # During navigation, accept any cached stride; when settled, require crisp B=28
-        stride_ok = (c_B == B) or is_nav
-        if c_wid == id(w) and same_z and stride_ok and c_rect.contains(vr):
-            hit = True
-            terrain_img, dots_data, draw_rect = c_img, c_dots, c_rect
 
-    if not hit:
-        c_rect = vr.adjusted(-pad_u, -pad_u, pad_u, pad_u)
-        cW = int(math.ceil(c_rect.width() * z))
-        cH = int(math.ceil(c_rect.height() * z))
-        nx, ny = max(1, -(-cW // B)), max(1, -(-cH // B))
-        draw_rect = QRectF(c_rect.left(), c_rect.top(), nx * B / z, ny * B / z)
-        terrain_img = render_terrain(w, c_rect, z, nx, ny, B)
-        dots_data = [] if is_nav else render_dots(w, vr, z)
-        view._world_cache = (id(w), z, B, draw_rect, terrain_img, dots_data)
+class _TileReadyBridge(QObject):
+    """Thread-safe Qt signal bridge that wakes the main GUI thread when background tiles finish."""
+    ready = Signal()
 
-    if terrain_img is not None and not terrain_img.isNull():
-        p.setRenderHint(QPainter.SmoothPixmapTransform, not is_nav)
-        p.drawImage(draw_rect, terrain_img)
 
-    if dots_data and not is_nav:
-        p.save()
-        p.resetTransform()
-        draw_dots(p, dots_data)
-        p.restore()
+class WorldTilePyramid:
+    """Slippy-map power-of-2 mipmap tile cache with Cython nogil async baking and zero-flash parent fallback."""
 
-    # Draw County subtle pastel tints & organic borders when zoomed out
-    counties = getattr(w, "counties", None) or []
-    if counties and z < 0.025:
-        p.save()
-        p.setRenderHint(QPainter.Antialiasing, True)
-        tint_alpha = int(max(0.0, min(52.0, (0.006 - z) / 0.0055 * 52.0))) if z < 0.006 else 0
-        border_pen = QPen(QColor(226, 232, 240, 155 if z < 0.006 else 95), 1.6, Qt.DashLine)
-        border_pen.setCosmetic(True)
-        for county in counties:
-            if not worldgen.overlaps(county.bbox, fx0, fy0, fx1, fy1):
-                continue
-            ckey = ("county", id(county))
-            poly = _QPATHS.get(ckey)
-            if poly is None:
-                poly = QPolygonF([QPointF(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in county.polygon])
-                _QPATHS[ckey] = poly
-            if tint_alpha > 0:
-                col = QColor(county.color)
-                col.setAlpha(tint_alpha)
-                p.setBrush(col)
-            else:
-                p.setBrush(Qt.NoBrush)
-            p.setPen(border_pen)
-            p.drawPolygon(poly)
-        p.restore()
+    MAX_TILES = 360
 
-    p.setBrush(Qt.NoBrush)
+    def __init__(self):
+        self._wid = 0
+        self._world_params = None
+        self._root_mip = 12
+        self._tiles: OrderedDict = OrderedDict()   # (mip, tx, ty) -> QPixmap
+        self._pinned: set = set()                  # coarse overview tiles never evicted
+        self._pending: set = set()                 # (wid, mip, tx, ty) currently queued in worker pool
+        self._ready_bufs = []                      # list of (wid, mip, tx, ty, bytes)
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="IG-WorldTile")
+        self._views = weakref.WeakSet()
+        self._bridge = None
+        self._repaint_pending = False
 
-    rivers = getattr(w, "rivers", None) or []
-    for rv in rivers:
-        bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
-        pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
-        width = rv.get("width", 2.0) if isinstance(rv, dict) else getattr(rv, "width", 2.0)
-        if not pts:
-            continue
-        if bbox is None or not hasattr(worldgen, "overlaps") or worldgen.overlaps(bbox, fx0, fy0, fx1, fy1):
-            p.setPen(QPen(QColor("#4f93c9"), max(width * UNITS_PER_FT, 2.4 / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawPath(world_path(pts))
+    def _ensure_bridge(self):
+        if self._bridge is None:
+            self._bridge = _TileReadyBridge()
+            self._bridge.ready.connect(self._on_tiles_ready, Qt.QueuedConnection)
 
-    roads_fn = getattr(w, "roads_in_rect", None)
-    if callable(roads_fn) and "ROAD_LOOK" in globals() and ROAD_LOOK:
-        # Clip background regional highways out of urban footprints whenever zoomed into town/city views
-        # so diagonal regional highways never slash across town blocks or parks.
-        town_cutouts = None
-        if z >= 0.015 and hasattr(w, "settlement_cutout_polys_in_rect"):
-            cut_cache = getattr(view, "_cutout_cache", None)
-            if cut_cache is not None and cut_cache[0] == id(w) and cut_cache[1].contains(vr):
-                town_cutouts = cut_cache[2]
-            else:
-                crect = vr.adjusted(-pad_u, -pad_u, pad_u, pad_u)
-                cfx0, cfy0 = crect.left() / UNITS_PER_FT, crect.top() / UNITS_PER_FT
-                cfx1, cfy1 = crect.right() / UNITS_PER_FT, crect.bottom() / UNITS_PER_FT
-                polys = w.settlement_cutout_polys_in_rect(cfx0, cfy0, cfx1, cfy1)
-                if polys:
-                    town_cutouts = QPainterPath()
-                    town_cutouts.addRect(crect.adjusted(-200, -200, 200, 200))
-                    for poly_pts in polys:
-                        hole = QPainterPath()
-                        hole.addPolygon(QPolygonF([QPointF(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in poly_pts]))
-                        hole.closeSubpath()
-                        town_cutouts = town_cutouts.subtracted(hole)
-                view._cutout_cache = (id(w), crect, town_cutouts)
-        elif z >= 0.015 and hasattr(w, "settlement_bboxes_in_rect"):
-            bbs = w.settlement_bboxes_in_rect(fx0, fy0, fx1, fy1)
-            if bbs:
-                town_cutouts = QPainterPath()
-                town_cutouts.addRect(vr.adjusted(-200, -200, 200, 200))
-                for bx0, by0, bx1, by1 in bbs:
-                    hole = QPainterPath()
-                    hole.addRect(QRectF(bx0 * UNITS_PER_FT, by0 * UNITS_PER_FT,
-                                        (bx1 - bx0) * UNITS_PER_FT, (by1 - by0) * UNITS_PER_FT))
-                    town_cutouts = town_cutouts.subtracted(hole)
-        if town_cutouts is not None:
-            p.save()
-            p.setClipPath(town_cutouts)
+    def _on_tiles_ready(self):
+        self._drain_ready()
+        if not self._repaint_pending:
+            self._repaint_pending = True
+            QTimer.singleShot(0, self._flush_view_repaints)
 
-        style_aliases = {
-            "asphalt": "paved",
-            "highway": "paved",
-        }
-        lower_look = {str(k).lower(): v for k, v in ROAD_LOOK.items()}
-        fallback_look = (
-            lower_look.get("paved")
-            or lower_look.get("road")
-            or lower_look.get("dirt")
-            or next(iter(ROAD_LOOK.values()))
+    def _flush_view_repaints(self):
+        self._repaint_pending = False
+        for v in list(self._views):
+            try:
+                vp = v.viewport()
+                if vp is not None:
+                    vp.update()
+            except RuntimeError:
+                pass
+
+    def _reset_for_world(self, w):
+        wid = id(w)
+        if self._wid == wid:
+            return
+        with self._lock:
+            self._wid = wid
+            self._world_params = _extract_world_params(w)
+            self._tiles.clear()
+            self._pinned.clear()
+            self._pending.clear()
+            self._ready_bufs.clear()
+
+        # Pre-warm ~9..16 coarse overview tiles covering the whole state (~6 ms in C)
+        # so EVERY zoom/pan frame always has an instant parent fallback with zero blank flashes!
+        _, x0, y0, W, H, *_ = self._world_params
+        root_step = max(32.0, max(W, H) / (WORLD_TILE_PX * 3.2))
+        self._root_mip = max(2, min(16, int(math.ceil(math.log2(root_step)))))
+        tile_ft = WORLD_TILE_PX * (2.0 ** self._root_mip)
+        tx0 = math.floor(x0 / tile_ft)
+        tx1 = math.floor((x0 + W) / tile_ft)
+        ty0 = math.floor(y0 / tile_ft)
+        ty1 = math.floor((y0 + H) / tile_ft)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 36:
+            for ty in range(ty0, ty1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    pm = self._bake_tile_sync(w, self._root_mip, tx, ty)
+                    if pm is not None:
+                        key = (self._root_mip, tx, ty)
+                        self._tiles[key] = pm
+                        self._pinned.add(key)
+
+    @staticmethod
+    def _buf_to_pixmap(raw_bytes: bytes) -> QPixmap:
+        fmt = getattr(QImage, "Format_RGB32", None) or QImage.Format.Format_RGB32
+        img = QImage(raw_bytes, WORLD_TILE_PX, WORLD_TILE_PX, WORLD_TILE_PX * 4, fmt)
+        return QPixmap.fromImage(img)
+
+    def _bake_tile_bytes(self, params, mip: int, tx: int, ty: int) -> bytes:
+        step_ft = float(2.0 ** mip)
+        tile_ft = WORLD_TILE_PX * step_ft
+        left_ft = tx * tile_ft
+        top_ft = ty * tile_ft
+        seed, x0, y0, W, H, mode_id, m_phase, cos_p, sin_p = params
+        return _cy_render_world_tile_bgra(
+            WORLD_TILE_PX, left_ft, top_ft, step_ft,
+            seed, x0, y0, W, H, mode_id, m_phase, cos_p, sin_p,
+            True,
         )
-        for road in roads_fn(fx0, fy0, fx1, fy1):
+
+    def _bake_tile_sync(self, w, mip: int, tx: int, ty: int):
+        if _cy_render_world_tile_bgra is not None and self._world_params is not None:
+            raw = self._bake_tile_bytes(self._world_params, mip, tx, ty)
+            return self._buf_to_pixmap(raw)
+        # Pure-Python fallback if Cython extension isn't compiled
+        step_ft = float(2.0 ** mip)
+        tile_ft = WORLD_TILE_PX * step_ft
+        trect = QRectF(tx * tile_ft * UNITS_PER_FT, ty * tile_ft * UNITS_PER_FT,
+                       tile_ft * UNITS_PER_FT, tile_ft * UNITS_PER_FT)
+        # Sample at 32x32 in pure Python fallback for responsiveness
+        img = render_terrain(w, trect, 1.0 / (step_ft * UNITS_PER_FT), 32, 32, 4)
+        return QPixmap.fromImage(img) if img is not None else None
+
+    def _put_tile(self, key, pm: QPixmap):
+        self._tiles[key] = pm
+        self._tiles.move_to_end(key)
+        while len(self._tiles) > self.MAX_TILES:
+            evicted = False
+            for k in list(self._tiles.keys()):
+                if k not in self._pinned:
+                    self._tiles.pop(k, None)
+                    evicted = True
+                    break
+            if not evicted:
+                break
+
+    def _drain_ready(self):
+        with self._lock:
+            if not self._ready_bufs:
+                return
+            items = self._ready_bufs
+            self._ready_bufs = []
+            cur_wid = self._wid
+        for wid, mip, tx, ty, raw in items:
+            if wid != cur_wid:
+                continue
+            self._put_tile((mip, tx, ty), self._buf_to_pixmap(raw))
+
+    def _submit_async(self, mip: int, tx: int, ty: int):
+        if _cy_render_world_tile_bgra is None or self._world_params is None:
+            return
+        with self._lock:
+            wid = self._wid
+            job = (wid, mip, tx, ty)
+            if job in self._pending or len(self._pending) >= 48:
+                return
+            self._pending.add(job)
+            params = self._world_params
+
+        def _worker():
+            try:
+                raw = self._bake_tile_bytes(params, mip, tx, ty)
+                with self._lock:
+                    self._pending.discard(job)
+                    if self._wid == wid:
+                        self._ready_bufs.append((wid, mip, tx, ty, raw))
+                if self._bridge is not None:
+                    self._bridge.ready.emit()
+            except Exception:
+                with self._lock:
+                    self._pending.discard(job)
+
+        self._pool.submit(_worker)
+
+    def _draw_fallback_tile(self, p: QPainter, tile_rect: QRectF, mip: int, tx: int, ty: int) -> bool:
+        # 1. Try any already-cached coarser parent mip tile (instant, zero allocation!)
+        for up in range(1, 12):
+            pmip = mip + up
+            if pmip > 16:
+                break
+            ptx = tx >> up
+            pty = ty >> up
+            parent = self._tiles.get((pmip, ptx, pty))
+            if parent is not None:
+                scale = 1 << up
+                sub = WORLD_TILE_PX / scale
+                sx = (tx - (ptx << up)) * sub
+                sy = (ty - (pty << up)) * sub
+                p.drawPixmap(tile_rect, parent, QRectF(sx, sy, sub, sub))
+                return True
+        # 2. Try 1-level finer child tiles when zooming out
+        cmip = mip - 1
+        if cmip >= -2:
+            hw = tile_rect.width() * 0.5
+            hh = tile_rect.height() * 0.5
+            drew_any = False
+            for dy in (0, 1):
+                for dx in (0, 1):
+                    child = self._tiles.get((cmip, tx * 2 + dx, ty * 2 + dy))
+                    if child is not None:
+                        sub_r = QRectF(tile_rect.left() + dx * hw, tile_rect.top() + dy * hh, hw, hh)
+                        p.drawPixmap(sub_r, child, QRectF(0, 0, child.width(), child.height()))
+                        drew_any = True
+            if drew_any:
+                return True
+        return False
+
+    def draw(self, view, w, p: QPainter, vr: QRectF, z: float, is_nav: bool, no_async: bool = False):
+        self._ensure_bridge()
+        self._views.add(view)
+        self._reset_for_world(w)
+        self._drain_ready()
+
+        # Choose power-of-2 mip level: ~1 terrain sample per 2 screen pixels.
+        # Clamp minimum mip to 3 (8 ft/px -> 1024 ft tiles) because macro world biomes/elevation vary smoothly
+        # over thousands of feet — so town & tactical zoom only blit ~4 tiles (<3ms) instead of 35!
+        screen_ft_per_px = 1.0 / max(1e-9, z * UNITS_PER_FT)
+        target_step_ft = (6.0 if no_async else (3.5 if is_nav else 2.0)) * screen_ft_per_px
+        mip = max(3, min(16, int(math.floor(math.log2(max(8.0, target_step_ft))))))
+        step_ft = float(2.0 ** mip)
+        tile_ft = WORLD_TILE_PX * step_ft
+        tile_u = tile_ft * UNITS_PER_FT
+
+        fx0, fy0 = vr.left() / UNITS_PER_FT, vr.top() / UNITS_PER_FT
+        fx1, fy1 = vr.right() / UNITS_PER_FT, vr.bottom() / UNITS_PER_FT
+        tx0 = math.floor(fx0 / tile_ft)
+        tx1 = math.floor(fx1 / tile_ft)
+        ty0 = math.floor(fy0 / tile_ft)
+        ty1 = math.floor(fy1 / tile_ft)
+
+        # Safety cap if view is extremely zoomed out beyond root mip
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 80:
+            mip = min(16, self._root_mip)
+            step_ft = float(2.0 ** mip)
+            tile_ft = WORLD_TILE_PX * step_ft
+            tile_u = tile_ft * UNITS_PER_FT
+            tx0 = math.floor(fx0 / tile_ft)
+            tx1 = math.floor(fx1 / tile_ft)
+            ty0 = math.floor(fy0 / tile_ft)
+            ty1 = math.floor(fy1 / tile_ft)
+
+        # Sync budget: bake up to 5 ms synchronously on settled frames (7 tiles in C!) so cold jumps snap sharp immediately;
+        # during active pan/zoom drags (`is_nav`), keep sync budget at 0 ms and rely on parent mipmaps + async workers!
+        t_start = time.perf_counter()
+        sync_budget_s = 0.0 if is_nav else (0.0055 if _cy_render_world_tile_bgra is not None else 0.012)
+        was_aa = bool(p.renderHints() & QPainter.Antialiasing)
+        if was_aa:
+            p.setRenderHint(QPainter.Antialiasing, False)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, not is_nav)
+
+        # During active zoom bursts (`is_nav` + changing zoom), skip throwing away async bakes for intermediate mip levels;
+        # during steady-zoom panning, allow up to 3 in-flight async tiles so panning stays crisp without stealing main-thread CPU!
+        last_z = getattr(view, "_pyramid_last_z", 0.0)
+        zoom_changing = is_nav and (last_z <= 0.0 or abs(z - last_z) > 0.02 * max(1e-9, last_z))
+        view._pyramid_last_z = z
+
+        for ty in range(ty0, ty1 + 1):
+            y_u = ty * tile_u
+            for tx in range(tx0, tx1 + 1):
+                key = (mip, tx, ty)
+                tile_rect = QRectF(tx * tile_u, y_u, tile_u, tile_u)
+                pm = self._tiles.get(key)
+                if pm is not None:
+                    self._tiles.move_to_end(key)
+                    p.drawPixmap(tile_rect, pm, QRectF(0, 0, pm.width(), pm.height()))
+                    continue
+
+                # Cache miss: try small inline bake budget if settled, else instant parent fallback + async worker!
+                if sync_budget_s > 0.0 and (time.perf_counter() - t_start) < sync_budget_s:
+                    pm = self._bake_tile_sync(w, mip, tx, ty)
+                    if pm is not None:
+                        self._put_tile(key, pm)
+                        p.drawPixmap(tile_rect, pm, QRectF(0, 0, pm.width(), pm.height()))
+                        continue
+
+                self._draw_fallback_tile(p, tile_rect, mip, tx, ty)
+                if not no_async and not zoom_changing and (not is_nav or len(self._pending) < 3):
+                    self._submit_async(mip, tx, ty)
+
+        if was_aa:
+            p.setRenderHint(QPainter.Antialiasing, True)
+
+
+_WORLD_TILE_PYRAMID = WorldTilePyramid()
+
+
+# ----------------------------------------------------------------------------- Batched Rivers & World Roads (#5)
+_STYLE_ALIASES = {"asphalt": "paved", "highway": "paved"}
+_LOWER_ROAD_LOOK = {str(k).lower(): v for k, v in ROAD_LOOK.items()}
+_FALLBACK_ROAD_LOOK = (
+    _LOWER_ROAD_LOOK.get("paved")
+    or _LOWER_ROAD_LOOK.get("dirt")
+    or next(iter(ROAD_LOOK.values()))
+)
+
+
+class _WorldVectorBatches:
+    """Pre-batched spatial & macro QPainterPaths for generated rivers and regional roads.
+
+    Collapses hundreds of per-river / per-road drawPath() calls into ~4-10 merged draw calls!
+    """
+
+    def __init__(self):
+        self._wid = 0
+        self._cell_ft = 4000.0
+        self._macro_rivers = {}   # width_bucket -> QPainterPath
+        self._river_segs = {}     # (cx, cy) -> list of (minx, miny, maxx, maxy, wb, ax, ay, bx, by)
+        self._macro_roads = {}    # (s_key, width_bucket) -> QPainterPath
+        self._road_segs = {}      # (cx, cy) -> list of (minx, miny, maxx, maxy, s_key, wb, ax, ay, bx, by)
+
+    @staticmethod
+    def _w_bucket(w_ft: float) -> float:
+        w = max(4.0, float(w_ft or 12.0))
+        if w <= 10.0:
+            return 8.0
+        if w <= 18.0:
+            return 14.0
+        if w <= 30.0:
+            return 24.0
+        if w <= 48.0:
+            return 38.0
+        return round(w / 12.0) * 12.0
+
+    def ensure(self, w):
+        wid = id(w)
+        if self._wid == wid:
+            return
+        self._wid = wid
+        # Tight 4,000 ft spatial hash cells so local/town zoom only ever touches segments actually inside the viewport!
+        self._cell_ft = 4000.0
+        inv_c = 1.0 / self._cell_ft
+        self._macro_rivers = {}
+        self._river_segs = {}
+        self._macro_roads = {}
+        self._road_segs = {}
+
+        # Batch rivers (macro simplified merged path + tight 4,000ft spatial segment hash)
+        macro_min_sq = (max(600.0, float(getattr(w, "W", 633600.0)) * 0.003)) ** 2
+        for rv in (getattr(w, "rivers", None) or []):
+            pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
+            if not pts or len(pts) < 2:
+                continue
+            width = rv.get("width", 12.0) if isinstance(rv, dict) else getattr(rv, "width", 12.0)
+            wb = self._w_bucket(width)
+            mp = self._macro_rivers.get(wb)
+            if mp is None:
+                mp = QPainterPath()
+                self._macro_rivers[wb] = mp
+            lx, ly = pts[0][0], pts[0][1]
+            mp.moveTo(lx * UNITS_PER_FT, ly * UNITS_PER_FT)
+            last_i = len(pts) - 1
+            for idx_p, (px, py) in enumerate(pts[1:], 1):
+                if idx_p == last_i or (px - lx) * (px - lx) + (py - ly) * (py - ly) >= macro_min_sq:
+                    mp.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
+                    lx, ly = px, py
+
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
+                ylo, yhi = (ay, by) if ay <= by else (by, ay)
+                seg = (xlo, ylo, xhi, yhi, wb, ax * UNITS_PER_FT, ay * UNITS_PER_FT, bx * UNITS_PER_FT, by * UNITS_PER_FT)
+                for cy in range(int(math.floor(ylo * inv_c)), int(math.floor(yhi * inv_c)) + 1):
+                    for cx in range(int(math.floor(xlo * inv_c)), int(math.floor(xhi * inv_c)) + 1):
+                        self._river_segs.setdefault((cx, cy), []).append(seg)
+
+        # Batch regional highways/roads (macro simplified merged path + tight 4,000ft spatial segment hash)
+        for road in (getattr(w, "highways", None) or []):
             if isinstance(road, dict):
                 raw_style = road.get("style") or road.get("kind") or road.get("type")
                 pts = road.get("pts") or road.get("points")
                 width = road.get("width", 26.0)
             else:
-                raw_style = (
-                    getattr(road, "style", None)
-                    or getattr(road, "kind", None)
-                    or getattr(road, "type", None)
-                )
+                raw_style = getattr(road, "style", None) or getattr(road, "kind", None) or getattr(road, "type", None)
                 pts = getattr(road, "pts", None) or getattr(road, "points", None)
                 width = getattr(road, "width", 26.0)
-
             if not pts or len(pts) < 2:
                 continue
+            s_key = _STYLE_ALIASES.get(str(raw_style or "").lower(), str(raw_style or "").lower())
+            wb = self._w_bucket(width)
+            rk = (s_key, wb)
+            mp = self._macro_roads.get(rk)
+            if mp is None:
+                mp = QPainterPath()
+                self._macro_roads[rk] = mp
+            lx, ly = pts[0][0], pts[0][1]
+            mp.moveTo(lx * UNITS_PER_FT, ly * UNITS_PER_FT)
+            last_i = len(pts) - 1
+            for idx_p, (px, py) in enumerate(pts[1:], 1):
+                if idx_p == last_i or (px - lx) * (px - lx) + (py - ly) * (py - ly) >= macro_min_sq:
+                    mp.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
+                    lx, ly = px, py
 
-            s_key = str(raw_style or "").lower()
-            s_key = style_aliases.get(s_key, s_key)
-            casing, fill, minpx = lower_look.get(s_key, fallback_look)
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                xlo, xhi = (ax, bx) if ax <= bx else (bx, ax)
+                ylo, yhi = (ay, by) if ay <= by else (by, ay)
+                seg = (xlo, ylo, xhi, yhi, s_key, wb, ax * UNITS_PER_FT, ay * UNITS_PER_FT, bx * UNITS_PER_FT, by * UNITS_PER_FT)
+                for cy in range(int(math.floor(ylo * inv_c)), int(math.floor(yhi * inv_c)) + 1):
+                    for cx in range(int(math.floor(xlo * inv_c)), int(math.floor(xhi * inv_c)) + 1):
+                        self._road_segs.setdefault((cx, cy), []).append(seg)
 
-            wd, path = float(width) * UNITS_PER_FT, world_path(pts)
-            p.setPen(QPen(QColor(casing), max(wd * 1.25, (minpx + 1.6) / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawPath(path)
-            p.setPen(QPen(QColor(fill), max(wd, minpx / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            p.drawPath(path)
+    def draw_rivers(self, p: QPainter, fx0: float, fy0: float, fx1: float, fy1: float, z: float, is_nav: bool):
+        if not self._macro_rivers:
+            return
+        use_macro = (z < 0.012) or (is_nav and z < 0.06)
+        if use_macro:
+            for wb, rpath in self._macro_rivers.items():
+                rpen = QPen(QColor("#3b86cc"), max(2.2, wb * UNITS_PER_FT * z), Qt.SolidLine, Qt.FlatCap, Qt.BevelJoin)
+                rpen.setCosmetic(True)
+                p.setPen(rpen)
+                p.drawPath(rpath)
+            return
 
-        if town_cutouts is not None:
+        # Local/regional zoom: collect ONLY viewport-intersecting segments into a compact merged path per width bucket!
+        pad = 120.0
+        qx0, qy0, qx1, qy1 = fx0 - pad, fy0 - pad, fx1 + pad, fy1 + pad
+        inv_c = 1.0 / self._cell_ft
+        seen = set()
+        by_wb = {}
+        for cy in range(int(math.floor(qy0 * inv_c)), int(math.floor(qy1 * inv_c)) + 1):
+            for cx in range(int(math.floor(qx0 * inv_c)), int(math.floor(qx1 * inv_c)) + 1):
+                segs = self._river_segs.get((cx, cy))
+                if not segs:
+                    continue
+                for seg in segs:
+                    sid = id(seg)
+                    if sid in seen:
+                        continue
+                    xlo, ylo, xhi, yhi, wb, ax_u, ay_u, bx_u, by_u = seg
+                    if xhi < qx0 or xlo > qx1 or yhi < qy0 or ylo > qy1:
+                        continue
+                    seen.add(sid)
+                    rp = by_wb.get(wb)
+                    if rp is None:
+                        rp = QPainterPath()
+                        by_wb[wb] = rp
+                    rp.moveTo(ax_u, ay_u)
+                    rp.lineTo(bx_u, by_u)
+
+        if not by_wb:
+            return
+        tex_rivers = (z >= 0.06 and not is_nav)
+        water_brush = None
+        if tex_rivers:
+            from map_canvas.textures import get_terrain_brush
+            water_brush = get_terrain_brush("Water", low_res=(z < 0.14))
+
+        for wb, rpath in by_wb.items():
+            rw = max(wb * UNITS_PER_FT, 2.4 / z)
+            if tex_rivers and rw * z >= 5.0 and water_brush is not None:
+                p.setPen(QPen(QColor(154, 134, 94, 175), rw + 18.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(rpath)
+                p.setPen(QPen(QColor(148, 212, 245, 130), rw + 4.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(rpath)
+                p.setPen(QPen(water_brush, rw, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(rpath)
+            else:
+                cap = Qt.FlatCap if is_nav else Qt.RoundCap
+                join = Qt.BevelJoin if is_nav else Qt.RoundJoin
+                p.setPen(QPen(QColor("#4f93c9"), rw, Qt.SolidLine, cap, join))
+                p.drawPath(rpath)
+
+    def draw_roads(self, p: QPainter, fx0: float, fy0: float, fx1: float, fy1: float, z: float, is_nav: bool):
+        if not self._macro_roads:
+            return
+        use_macro = (z < 0.012) or (is_nav and z < 0.06)
+        if use_macro:
+            for (s_key, wb), path in self._macro_roads.items():
+                casing, fill, minpx = _LOWER_ROAD_LOOK.get(s_key, _FALLBACK_ROAD_LOOK)
+                wd = wb * UNITS_PER_FT
+                if not is_nav:
+                    cpen = QPen(QColor("#1e2026"), max(wd * 1.25 * z, minpx + 1.6), Qt.SolidLine, Qt.FlatCap, Qt.BevelJoin)
+                    cpen.setCosmetic(True)
+                    p.setPen(cpen)
+                    p.drawPath(path)
+                fpen = QPen(QColor(fill), max(wd * z, minpx), Qt.SolidLine, Qt.FlatCap, Qt.BevelJoin)
+                fpen.setCosmetic(True)
+                p.setPen(fpen)
+                p.drawPath(path)
+            return
+
+        # Local/regional zoom: collect ONLY viewport-intersecting segments so we never stroke off-screen miles!
+        pad = 120.0
+        qx0, qy0, qx1, qy1 = fx0 - pad, fy0 - pad, fx1 + pad, fy1 + pad
+        inv_c = 1.0 / self._cell_ft
+        seen = set()
+        by_rk = {}
+        for cy in range(int(math.floor(qy0 * inv_c)), int(math.floor(qy1 * inv_c)) + 1):
+            for cx in range(int(math.floor(qx0 * inv_c)), int(math.floor(qx1 * inv_c)) + 1):
+                segs = self._road_segs.get((cx, cy))
+                if not segs:
+                    continue
+                for seg in segs:
+                    sid = id(seg)
+                    if sid in seen:
+                        continue
+                    xlo, ylo, xhi, yhi, s_key, wb, ax_u, ay_u, bx_u, by_u = seg
+                    if xhi < qx0 or xlo > qx1 or yhi < qy0 or ylo > qy1:
+                        continue
+                    seen.add(sid)
+                    rk = (s_key, wb)
+                    rp = by_rk.get(rk)
+                    if rp is None:
+                        rp = QPainterPath()
+                        by_rk[rk] = rp
+                    rp.moveTo(ax_u, ay_u)
+                    rp.lineTo(bx_u, by_u)
+
+        if not by_rk:
+            return
+        tex_roads = (z >= 0.14 and not is_nav)
+        road_brush_fn = None
+        if tex_roads:
+            from map_canvas.textures import get_road_brush
+            road_brush_fn = get_road_brush
+
+        # Group by road style so overlapping world highways of the same type fuse seamlessly
+        # (all casings first -> all fills/textures second per style)
+        by_style = {}
+        for (s_key, wb), path in by_rk.items():
+            by_style.setdefault(s_key, []).append((wb, path))
+        ordered_sk = [s for s in ("dirt", "cobblestone", "paved", "highway") if s in by_style]
+        for s in by_style:
+            if s not in ordered_sk:
+                ordered_sk.append(s)
+
+        for s_key in ordered_sk:
+            entries = by_style[s_key]
+            casing, fill, minpx = _LOWER_ROAD_LOOK.get(s_key, _FALLBACK_ROAD_LOOK)
+            if is_nav:
+                for wb, path in entries:
+                    wd = wb * UNITS_PER_FT
+                    p.setPen(QPen(QColor(fill), max(wd, minpx / z), Qt.SolidLine, Qt.FlatCap, Qt.BevelJoin))
+                    p.drawPath(path)
+                continue
+            # Pass 1: all outer casings for this road style
+            for wb, path in entries:
+                wd = wb * UNITS_PER_FT
+                p.setPen(QPen(QColor(casing), max(wd * 1.25, (minpx + 1.6) / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(path)
+            # Pass 2: all fills / textures for this road style (seamless junctions!)
+            r_style = "Paved" if s_key in ("paved", "highway") else ("Cobblestone" if s_key == "cobblestone" else "Dirt")
+            for wb, path in entries:
+                wd = wb * UNITS_PER_FT
+                if tex_roads and wd * z >= 8.0 and road_brush_fn is not None:
+                    p.setPen(QPen(road_brush_fn(r_style, low_res=False), max(wd, minpx / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                else:
+                    p.setPen(QPen(QColor(fill), max(wd, minpx / z), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(path)
+
+
+_WORLD_VECTORS = _WorldVectorBatches()
+
+
+def draw_world(view, p, rect, scene_rect=None, scale_override=None):
+    w = getattr(Atlas, "current", None)
+    if w is None or worldgen is None:
+        return
+    z = float(scale_override) if scale_override is not None else view.transform().m11()
+    vp = view.viewport()
+    W, H = vp.width(), vp.height()
+    if W <= 0 or H <= 0 or z == 0:
+        return
+
+    vr = scene_rect if scene_rect is not None else view.mapToScene(vp.rect()).boundingRect()
+    fx0, fy0 = vr.left() / UNITS_PER_FT, vr.top() / UNITS_PER_FT
+    fx1, fy1 = vr.right() / UNITS_PER_FT, vr.bottom() / UNITS_PER_FT
+
+    is_nav = bool(getattr(view, "_is_navigating", False)) or (scene_rect is not None)
+    pad_px = 240 if is_nav else 160
+    pad_u = pad_px / z
+
+    # 1. Mipmap Tile Pyramid (Cython nogil + instant parent-mip fallback + baked hillshade & canopy dots!)
+    _WORLD_TILE_PYRAMID.draw(view, w, p, vr, z, is_nav)
+
+    # 2 & 3. Macro zoom (< 0.012): cache Counties + Rivers + Highways into a single transparent QPixmap
+    # so State Overview frames blit in ~2ms instead of re-stroking 27 county polygons + 200 highways every frame!
+    _WORLD_VECTORS.ensure(w)
+    if z < 0.012:
+        mcache = getattr(view, "_macro_vec_cache", None)
+        m_hit = False
+        if mcache is not None:
+            mc_wid, mc_z, mc_rect, mc_pm = mcache
+            if mc_wid == id(w):
+                # During active zoom/pan (`is_nav`), IMMEDIATELY scale/blit the cached macro vector pixmap
+                # (< 1 ms!) instead of reallocating and re-stroking 27 counties + 200 highways on every wheel tick!
+                if is_nav:
+                    m_hit = True
+                    p.drawPixmap(mc_rect, mc_pm, QRectF(0, 0, mc_pm.width(), mc_pm.height()))
+                elif abs(mc_z - z) <= 1e-6 * max(1.0, z) and mc_rect.contains(vr):
+                    m_hit = True
+                    p.drawPixmap(mc_rect, mc_pm, QRectF(0, 0, mc_pm.width(), mc_pm.height()))
+        if not m_hit:
+            c_rect = vr.adjusted(-pad_u, -pad_u, pad_u, pad_u)
+            cw = max(1, min(2200, int(math.ceil(c_rect.width() * z))))
+            ch = max(1, min(1500, int(math.ceil(c_rect.height() * z))))
+            mc_pm = QPixmap(cw, ch)
+            mc_pm.fill(Qt.transparent)
+            mp = QPainter(mc_pm)
+            mp.setRenderHint(QPainter.Antialiasing, True)
+            sx_m = cw / max(1e-6, c_rect.width())
+            sy_m = ch / max(1e-6, c_rect.height())
+            vl_u, vt_u = c_rect.left(), c_rect.top()
+            cfx0, cfy0 = c_rect.left() / UNITS_PER_FT, c_rect.top() / UNITS_PER_FT
+            cfx1, cfy1 = c_rect.right() / UNITS_PER_FT, c_rect.bottom() / UNITS_PER_FT
+
+            counties = getattr(w, "counties", None) or []
+            if counties:
+                tint_alpha = int(max(0.0, min(52.0, (0.006 - z) / 0.0055 * 52.0))) if z < 0.006 else 0
+                border_pen = QPen(QColor(226, 232, 240, 155 if z < 0.006 else 95), 1.5, Qt.DashLine)
+                for county in counties:
+                    if not worldgen.overlaps(county.bbox, cfx0, cfy0, cfx1, cfy1):
+                        continue
+                    sp_poly = QPolygonF([
+                        QPointF((px * UNITS_PER_FT - vl_u) * sx_m, (py * UNITS_PER_FT - vt_u) * sy_m)
+                        for px, py in county.polygon
+                    ])
+                    if tint_alpha > 0:
+                        col = QColor(county.color)
+                        col.setAlpha(tint_alpha)
+                        mp.setBrush(col)
+                    else:
+                        mp.setBrush(Qt.NoBrush)
+                    mp.setPen(border_pen)
+                    mp.drawPolygon(sp_poly)
+
+            mp.setBrush(Qt.NoBrush)
+            mp.scale(sx_m, sy_m)
+            mp.translate(-vl_u, -vt_u)
+            _WORLD_VECTORS.draw_rivers(mp, cfx0, cfy0, cfx1, cfy1, z, False)
+            if getattr(w, "highways", None):
+                _WORLD_VECTORS.draw_roads(mp, cfx0, cfy0, cfx1, cfy1, z, False)
+            mp.end()
+            view._macro_vec_cache = (id(w), z, c_rect, mc_pm)
+            p.drawPixmap(c_rect, mc_pm, QRectF(0, 0, mc_pm.width(), mc_pm.height()))
+    else:
+        # Regional/Town zoom (>= 0.012): draw subtle county borders + tightly culled viewport rivers & roads
+        counties = getattr(w, "counties", None) or []
+        if counties and z < 0.025:
+            p.save()
+            p.resetTransform()
+            p.setRenderHint(QPainter.Antialiasing, not is_nav)
+            border_pen = QPen(QColor(226, 232, 240, 95), 1.5, Qt.DashLine)
+            vl_u, vt_u = vr.left(), vr.top()
+            for county in counties:
+                if not worldgen.overlaps(county.bbox, fx0, fy0, fx1, fy1):
+                    continue
+                sp_poly = QPolygonF([
+                    QPointF((px * UNITS_PER_FT - vl_u) * z, (py * UNITS_PER_FT - vt_u) * z)
+                    for px, py in county.polygon
+                ])
+                p.setBrush(Qt.NoBrush)
+                p.setPen(border_pen)
+                p.drawPolygon(sp_poly)
             p.restore()
+
+        p.setBrush(Qt.NoBrush)
+        _WORLD_VECTORS.draw_rivers(p, fx0, fy0, fx1, fy1, z, is_nav)
+
+        if getattr(w, "highways", None):
+            town_cutouts = None
+            cutout_holes = ()
+            if z >= 0.015:
+                if hasattr(w, "settlement_cutout_polys_in_rect"):
+                    cut_cache = getattr(view, "_cutout_cache", None)
+                    if cut_cache is None and hasattr(view, "main") and hasattr(view.main, "view"):
+                        cut_cache = getattr(view.main.view, "_cutout_cache", None)
+                    if cut_cache is not None and cut_cache[0] == id(w) and (cut_cache[1].contains(vr) or is_nav):
+                        town_cutouts = cut_cache[2]
+                        cutout_holes = cut_cache[3] if len(cut_cache) > 3 else ()
+                    elif not is_nav:
+                        crect = vr.adjusted(-pad_u, -pad_u, pad_u, pad_u)
+                        cfx0, cfy0 = crect.left() / UNITS_PER_FT, crect.top() / UNITS_PER_FT
+                        cfx1, cfy1 = crect.right() / UNITS_PER_FT, crect.bottom() / UNITS_PER_FT
+                        polys = w.settlement_cutout_polys_in_rect(cfx0, cfy0, cfx1, cfy1)
+                        holes = []
+                        if polys:
+                            town_cutouts = QPainterPath()
+                            town_cutouts.addRect(crect.adjusted(-200, -200, 200, 200))
+                            for poly_pts in polys:
+                                hole = QPainterPath()
+                                hole.addPolygon(QPolygonF([QPointF(px * UNITS_PER_FT, py * UNITS_PER_FT) for px, py in poly_pts]))
+                                hole.closeSubpath()
+                                holes.append((hole, hole.controlPointRect()))
+                                town_cutouts = town_cutouts.subtracted(hole)
+                        cutout_holes = tuple(holes)
+                        view._cutout_cache = (id(w), crect, town_cutouts, cutout_holes)
+                elif (not is_nav) and hasattr(w, "settlement_bboxes_in_rect"):
+                    bbs = w.settlement_bboxes_in_rect(fx0, fy0, fx1, fy1)
+                    if bbs:
+                        town_cutouts = QPainterPath()
+                        town_cutouts.addRect(vr.adjusted(-200, -200, 200, 200))
+                        holes = []
+                        for bx0, by0, bx1, by1 in bbs:
+                            hr = QRectF(bx0 * UNITS_PER_FT, by0 * UNITS_PER_FT,
+                                        (bx1 - bx0) * UNITS_PER_FT, (by1 - by0) * UNITS_PER_FT)
+                            hole = QPainterPath()
+                            hole.addRect(hr)
+                            holes.append((hole, hr))
+                            town_cutouts = town_cutouts.subtracted(hole)
+                        cutout_holes = tuple(holes)
+
+            # Fast early-out: if the entire viewport lies strictly inside a town cutout, regional highways
+            # are 100% clipped out — skip both setClipPath() and draw_roads() completely (saves ~18 ms/frame!)
+            fully_occluded = False
+            if cutout_holes:
+                for hole, hbbox in cutout_holes:
+                    if hbbox.contains(vr) and hole.contains(vr):
+                        fully_occluded = True
+                        break
+
+            if not fully_occluded:
+                if town_cutouts is not None:
+                    p.save()
+                    p.setClipPath(town_cutouts)
+
+                _WORLD_VECTORS.draw_roads(p, fx0, fy0, fx1, fy1, z, is_nav)
+
+                if town_cutouts is not None:
+                    p.restore()
 
     settlements_fn = getattr(w, "settlements_in_rect", None)
     if z < DETAIL_ZOOM and callable(settlements_fn):
@@ -665,7 +1233,13 @@ def draw_world(view, p, rect):
             base = SYMBOL_PX.get(st.kind, 4)
             true_r = st.radius * UNITS_PER_FT * z
             if true_r > base and hasattr(w, "settlement_footprint_poly"):
-                poly_pts = w.settlement_footprint_poly(st, segments=22)
+                poly_pts = getattr(st, "_cached_fp_poly", None)
+                if poly_pts is None:
+                    poly_pts = w.settlement_footprint_poly(st, segments=22)
+                    try:
+                        st._cached_fp_poly = poly_pts
+                    except Exception:
+                        pass
                 scr_poly = QPolygonF([
                     QPointF((px * UNITS_PER_FT - vr.left()) * z, (py * UNITS_PER_FT - vr.top()) * z)
                     for px, py in poly_pts

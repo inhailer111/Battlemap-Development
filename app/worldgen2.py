@@ -15,6 +15,8 @@ try:
         rot_rect_corners as _cy_rot_rect_corners,
         rot_rects_overlap as _cy_rot_rects_overlap,
         check_building_clear as _cy_check_building_clear,
+        snap_to_nearest_road_fast as _cy_snap_to_nearest_road_fast,
+        pack_curve_buildings_fast as _cy_pack_curve_buildings_fast,
     )
     CYTHON_ENABLED = True
 except ImportError:
@@ -25,6 +27,8 @@ except ImportError:
     _cy_rot_rect_corners = None
     _cy_rot_rects_overlap = None
     _cy_check_building_clear = None
+    _cy_snap_to_nearest_road_fast = None
+    _cy_pack_curve_buildings_fast = None
     CYTHON_ENABLED = False
 
 
@@ -1327,21 +1331,50 @@ class WorldGen:
     def settlements_near(self, x: float, y: float, max_dist: float) -> List[Settlement]:
         return [s for s in self.all_settlements() if math.hypot(s.x - x, s.y - y) <= max_dist]
 
+    def _ensure_snap_road_cache(self) -> list:
+        cache = getattr(self, "_snap_road_cache", None)
+        n_hw = len(self.highways)
+        if cache is None or len(cache) > n_hw:
+            cache = []
+            self._snap_road_cache = cache
+        # Incrementally index only newly-appended highways (O(1) amortized during _build_state_highways!)
+        while len(cache) < n_hw:
+            road = self.highways[len(cache)]
+            pts = road.get("pts", [])
+            if len(pts) >= 2:
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                cache.append((min(xs), min(ys), max(xs), max(ys), pts))
+            else:
+                cache.append((1e18, 1e18, -1e18, -1e18, []))
+        return cache
+
     def snap_to_nearest_road(self, x: float, y: float, max_snap: float = 1200.0) -> Tuple[float, float]:
+        entries = self._ensure_snap_road_cache()
+        if _cy_snap_to_nearest_road_fast is not None:
+            return _cy_snap_to_nearest_road_fast(x, y, max_snap, entries)
         best_pt = (x, y)
         best_dist = max_snap
-        for road in self.highways:
-            pts = road.get("pts", [])
+        best_d2 = max_snap * max_snap
+        for rx0, ry0, rx1, ry1, pts in entries:
+            if x < rx0 - best_dist or x > rx1 + best_dist or y < ry0 - best_dist or y > ry1 + best_dist:
+                continue
             for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
                 dx, dy = x2 - x1, y2 - y1
                 len_sq = dx * dx + dy * dy
                 if len_sq <= 1e-9:
                     continue
-                t = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / len_sq))
+                t = ((x - x1) * dx + (y - y1) * dy) / len_sq
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
                 px, py = x1 + t * dx, y1 + t * dy
-                d = math.hypot(x - px, y - py)
-                if d < best_dist:
-                    best_dist = d
+                ex, ey = x - px, y - py
+                d2 = ex * ex + ey * ey
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_dist = math.sqrt(d2)
                     best_pt = (px, py)
         return best_pt
 
@@ -2670,6 +2703,79 @@ class WorldGen:
             )
             for rx0, ry0, rx1, ry1, rw in all_road_segs
         ]
+
+        # Fast Cython curve building packer (runs binary curve sampling + water + SAT clearance in C!)
+        if _cy_pack_curve_buildings_fast is not None:
+            est_slots = max(4, int(total_len / 18.0) + 4)
+            cands = []
+            meta = []
+            for _ in range(est_slots):
+                if is_dt:
+                    kind, lbl, zone, bw, bh = self._pick_commercial_building(rng, s, slot_i >= 0, slot_i)
+                    if slot_i >= 0:
+                        slot_i += 1
+                    cands.append((False, bw, bh))
+                    meta.append((kind, lbl, zone))
+                elif is_ind:
+                    kind = "depot" if self.genre == "Sci-Fi" else ("granary" if self.genre == "Fantasy" else "warehouse")
+                    lbl = "Depot" if kind == "depot" else ("Granary" if kind == "granary" else "Warehouse")
+                    zone = "industrial"
+                    bw, bh = self._snap5(rng.uniform(44.0, 64.0)), self._snap5(rng.uniform(30.0, 42.0))
+                    cands.append((False, bw, bh))
+                    meta.append((kind, lbl, zone))
+                else:
+                    if rng.random() < skip_prob:
+                        cands.append((True, 0.0, 0.0))
+                        meta.append(("", "", ""))
+                        continue
+                    if p["high_density"] and self.genre == "Contagion" and rng.random() < 0.35:
+                        kind, lbl, zone = "apartments", "Apts", "residential"
+                        bw, bh = self._snap5(rng.uniform(34.0, 46.0)), self._snap5(rng.uniform(22.0, 28.0))
+                    else:
+                        kind = rng.choice((res_kind, res_kind, "duplex")) if self.genre == "Contagion" else res_kind
+                        lbl, zone = "", "residential"
+                        bw, bh = self._snap5(rng.uniform(22.0, 32.0)), self._snap5(rng.uniform(18.0, 25.0))
+                    cands.append((False, bw, bh))
+                    meta.append((kind, lbl, zone))
+
+            mode_name = str(getattr(self, "geography_mode", "coastal_ridge") or "coastal_ridge")
+            mode_id = {"coastal_ridge": 0, "inland_river_valley": 1, "highland_lakes": 2, "coast_islands": 3}.get(mode_name, 3)
+            phase = (self.seed % 360) * (math.pi / 180.0)
+            placed_res = _cy_pack_curve_buildings_fast(
+                edge_pts, road_w, setback, gap, inward_pt[0], inward_pt[1],
+                cands, road_seg_boxes, placed_polys,
+                int(self.seed), float(self.x0), float(self.y0), float(self.W), float(self.H),
+                mode_id, float(self.seed % 17), math.cos(phase), math.sin(phase),
+            )
+            for ci, bcx, bcy, bw, bh, angle_deg in placed_res:
+                kind, lbl, zone = meta[ci]
+                specs.append({
+                    "t": "building",
+                    "kind": kind,
+                    "label": lbl,
+                    "zone": zone,
+                    "x": bcx - bw * 0.5,
+                    "y": bcy - bh * 0.5,
+                    "w": bw,
+                    "h": bh,
+                    "angle": angle_deg,
+                })
+                placed_count += 1
+                if is_ind and rng.random() < 0.55:
+                    rad_a = math.radians(angle_deg)
+                    nx_b, ny_b = -math.sin(rad_a), math.cos(rad_a)
+                    if (inward_pt[0] - bcx) * nx_b + (inward_pt[1] - bcy) * ny_b < 0.0:
+                        nx_b, ny_b = -nx_b, -ny_b
+                    specs.append({"t": "prop", "kind": "crate", "x": bcx + nx_b * (bh * 0.5 + 9.0), "y": bcy + ny_b * (bh * 0.5 + 9.0), "rot": int(angle_deg) % 360})
+                elif (not is_dt) and rng.random() < p["tree_prob"]:
+                    rad_a = math.radians(angle_deg)
+                    nx_b, ny_b = -math.sin(rad_a), math.cos(rad_a)
+                    if (inward_pt[0] - bcx) * nx_b + (inward_pt[1] - bcy) * ny_b < 0.0:
+                        nx_b, ny_b = -nx_b, -ny_b
+                    tx, ty = bcx + nx_b * (bh * 0.5 + 11.0), bcy + ny_b * (bh * 0.5 + 11.0)
+                    if not self.is_water(tx, ty):
+                        specs.append({"t": "prop", "kind": "tree", "x": tx, "y": ty, "rot": 0})
+            return placed_count
 
         cur = 12.0
         while cur < total_len - 18.0:

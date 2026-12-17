@@ -13,22 +13,23 @@ from ui_docks.player_sheet import CharacterSheetWidget
 
 HUD_STYLE = """
 QFrame#PlayerHud {
-    background: rgba(15, 23, 42, 224);
-    border: 1px solid rgba(100, 116, 139, 150);
-    border-radius: 10px;
+    background: rgba(13, 19, 32, 232);
+    border: 1px solid rgba(100, 116, 139, 115);
+    border-radius: 12px;
 }
 QFrame#PlayerHud QPushButton {
-    background: rgba(30, 41, 59, 210);
+    background: rgba(26, 36, 56, 220);
     color: #e2e8f0;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 3px 6px;
+    border: 1px solid #2e3d59;
+    border-radius: 7px;
+    padding: 5px 9px;
     font-size: 11px;
-    font-weight: bold;
+    font-weight: 700;
 }
 QFrame#PlayerHud QPushButton:hover {
-    background: #334155;
+    background: #2b3a57;
     border-color: #60a5fa;
+    color: #ffffff;
 }
 QFrame#PlayerHud QPushButton:checked {
     background: #2563eb;
@@ -43,29 +44,31 @@ QFrame#PlayerHud QLabel {
 
 DRAWER_STYLE = """
 QFrame#PlayerDrawer {
-    background: #131823;
-    border-left: 1px solid #2b3448;
+    background: #101624;
+    border-left: 1px solid #243047;
 }
 QFrame#PlayerDrawer QGroupBox {
-    border: 1px solid #283246;
-    border-radius: 7px;
-    margin-top: 10px;
-    padding: 10px 8px 8px 8px;
-    font-weight: bold;
-    color: #cbd5e1;
+    background: #172032;
+    border: 1px solid #25334d;
+    border-radius: 9px;
+    margin-top: 14px;
+    padding: 12px 10px 10px 10px;
+    font-weight: 700;
+    color: #7dd3fc;
 }
 QFrame#PlayerDrawer QGroupBox::title {
     subcontrol-origin: margin;
     left: 10px;
-    padding: 0 4px;
+    padding: 1px 6px;
+    background: #101624;
 }
 """
 
 TOAST_STYLE = """
 QFrame#RollToast {
-    background: rgba(15, 23, 42, 235);
+    background: rgba(13, 19, 32, 240);
     border: 1.5px solid #38bdf8;
-    border-radius: 9px;
+    border-radius: 10px;
 }
 """
 
@@ -152,10 +155,17 @@ class PlayerWindow(QMainWindow):
         rlay.addWidget(self.drawer)
         self.setCentralWidget(root)
 
-        # ---- Floating Top HUD overlaid on the map view stack (floats over both 2D & Iso 2.5D!)
-        self.hud = self._build_floating_hud()
-        self.hud.setParent(self.view_stack)
-        self.hud.show()
+        # ---- 3-Island Floating HUD overlaid on the map view stack (zero clipping at any size!)
+        self.hud_left, self.hud_right, self.hud_bottom = self._build_floating_huds()
+        self.hud = self.hud_right  # legacy alias
+        for island in (self.hud_left, self.hud_right, self.hud_bottom):
+            island.setParent(self.view_stack)
+            island.show()
+
+        # ---- Empty-Map Frosted CTA Card (auto-hides once any player token exists)
+        self.empty_card = self._build_empty_card()
+        self.empty_card.setParent(self.view_stack)
+        self.empty_card.hide()
 
         # ---- Floating Roll Toast overlaid bottom-left of the map view stack
         self.toast = QFrame(self.view_stack)
@@ -182,41 +192,117 @@ class PlayerWindow(QMainWindow):
         self.refresh_players()
         self.sync_roll_history()
         self.sync_notes()
+        self.apply_theme()
         QTimer.singleShot(0, self._position_overlays)
 
-    # ------------------------------------------------------------------ Floating Top HUD
-    def _build_floating_hud(self) -> QFrame:
-        hud = QFrame()
-        hud.setObjectName("PlayerHud")
-        hud.setStyleSheet(HUD_STYLE)
-        lay = QHBoxLayout(hud)
-        lay.setContentsMargins(10, 5, 10, 5)
-        lay.setSpacing(6)
+    def apply_theme(self, theme: dict = None):
+        from core.theme import (
+            ACTIVE_THEME, DEFAULT_THEME, build_player_drawer_stylesheet,
+            build_player_hud_stylesheet, contrast_text, mix_hex, rgba_str, sanitize_theme,
+        )
+        base = theme if theme is not None else (ACTIVE_THEME if ACTIVE_THEME.get("sync_players", True) else DEFAULT_THEME)
+        t = sanitize_theme(base)
+        hud_qss = build_player_hud_stylesheet(t)
+        for island in (self.hud_left, self.hud_right, self.hud_bottom):
+            island.setStyleSheet(hud_qss)
+        self.drawer.setStyleSheet(build_player_drawer_stylesheet(t))
+        acc_fg = contrast_text(t["accent"])
+        acc_hi = mix_hex(t["accent"], "#ffffff", 0.30)
+        acc_hov = mix_hex(t["accent"], "#000000", 0.14)
+        self.btn_create_char.setStyleSheet(
+            f"QPushButton {{ background:{t['accent']}; color:{acc_fg}; border:1px solid {acc_hi}; "
+            f"border-radius:7px; padding:5px 10px; font-size:11px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{acc_hov}; }}"
+        )
+        if hasattr(self, "empty_card"):
+            self.empty_card.setStyleSheet(
+                f"QFrame#PlayerEmptyCard {{"
+                f"  background: {rgba_str(t['surface'], 232)};"
+                f"  border: 1px solid {rgba_str(t['accent_secondary'], 115)};"
+                f"  border-radius: 14px;"
+                f"}}"
+            )
 
-        # Clock & Day/Night indicator
-        self.hud_clock = QLabel("Day 1 · 08:00–10:00")
-        self.hud_clock.setStyleSheet("font-weight:bold; color:#fde047; padding-right:4px;")
-        lay.addWidget(self.hud_clock)
+    # ------------------------------------------------------------------ 3-Island Floating HUD
+    def _build_floating_huds(self):
+        # 1. Top-Left Island: Clock, Floor & Combat Turn Spotlight
+        hud_left = QFrame()
+        hud_left.setObjectName("PlayerHud")
+        hud_left.setStyleSheet(HUD_STYLE)
+        llay = QHBoxLayout(hud_left)
+        llay.setContentsMargins(11, 6, 11, 6)
+        llay.setSpacing(7)
 
-        self.hud_floor = QLabel("1F")
+        self.hud_clock = QLabel("☀ Day 1 · 08:00–10:00")
+        self.hud_clock.setStyleSheet("font-weight:700; color:#fde047;")
+        llay.addWidget(self.hud_clock)
+
+        self.hud_floor = QLabel("Floor: 1F")
         self.hud_floor.setStyleSheet(
-            "background:#1e3a5f; color:#93c5fd; border:1px solid #3b82f6; "
-            "border-radius:4px; padding:1px 6px; font-weight:bold; font-size:10px;"
+            "background:#172554; color:#93c5fd; border:1px solid #3b82f6; "
+            "border-radius:5px; padding:2px 7px; font-weight:700; font-size:10px;"
         )
         self.hud_floor.setVisible(False)
-        lay.addWidget(self.hud_floor)
+        llay.addWidget(self.hud_floor)
 
         self.hud_turn = QLabel("")
         self.hud_turn.setStyleSheet(
             "background:#451a03; color:#fde68a; border:1px solid #f59e0b; "
-            "border-radius:4px; padding:1px 6px; font-weight:bold; font-size:10px;"
+            "border-radius:5px; padding:2px 8px; font-weight:700; font-size:10px;"
         )
         self.hud_turn.setVisible(False)
-        lay.addWidget(self.hud_turn)
+        llay.addWidget(self.hud_turn)
 
-        lay.addWidget(self._vsep())
+        # 2. Top-Right Island: Camera Sync, Create Character & Sheet Drawer Toggle
+        hud_right = QFrame()
+        hud_right.setObjectName("PlayerHud")
+        hud_right.setStyleSheet(HUD_STYLE)
+        rlay = QHBoxLayout(hud_right)
+        rlay.setContentsMargins(9, 5, 9, 5)
+        rlay.setSpacing(6)
 
-        # Map Tool Mode Buttons
+        self.btn_go_gm = QPushButton("Go to GM")
+        self.btn_go_gm.setToolTip("Quickly pan & zoom to the GM's current screen location (G)")
+        self.btn_go_gm.setCursor(Qt.PointingHandCursor)
+        self.btn_go_gm.clicked.connect(self._jump_to_gm_view)
+        rlay.addWidget(self.btn_go_gm)
+
+        self.btn_follow_gm = QPushButton("Follow GM")
+        self.btn_follow_gm.setCheckable(True)
+        self.btn_follow_gm.setChecked(bool(getattr(self.main, "mirror", True)))
+        self.btn_follow_gm.setToolTip("Lock player camera to mirror the GM's pan and zoom in real time (F)")
+        self.btn_follow_gm.setCursor(Qt.PointingHandCursor)
+        self.btn_follow_gm.toggled.connect(self._toggle_follow_gm)
+        rlay.addWidget(self.btn_follow_gm)
+
+        rlay.addWidget(self._vsep())
+
+        self.btn_create_char = QPushButton("+ Character")
+        self.btn_create_char.setToolTip("Create a new character and submit to the GM")
+        self.btn_create_char.setCursor(Qt.PointingHandCursor)
+        self.btn_create_char.setStyleSheet(
+            "QPushButton { background:#2563eb; color:#ffffff; border:1px solid #60a5fa; "
+            "border-radius:7px; padding:5px 10px; font-size:11px; font-weight:700; }"
+            "QPushButton:hover { background:#1d4ed8; }"
+        )
+        self.btn_create_char.clicked.connect(lambda: self.main.open_character_creator(created_by="player", parent=self))
+        rlay.addWidget(self.btn_create_char)
+
+        self.btn_drawer = QPushButton("Sheet ◀")
+        self.btn_drawer.setCheckable(True)
+        self.btn_drawer.setToolTip("Toggle Player Character Sheet & Dice Drawer (Tab)")
+        self.btn_drawer.setCursor(Qt.PointingHandCursor)
+        self.btn_drawer.clicked.connect(lambda checked: self.set_drawer_open(checked))
+        rlay.addWidget(self.btn_drawer)
+
+        # 3. Bottom-Center Hotbar: Map Tools + Quick Dice
+        hud_bottom = QFrame()
+        hud_bottom.setObjectName("PlayerHud")
+        hud_bottom.setStyleSheet(HUD_STYLE)
+        blay = QHBoxLayout(hud_bottom)
+        blay.setContentsMargins(10, 6, 10, 6)
+        blay.setSpacing(5)
+
         self.tool_group = QButtonGroup(self)
         self.tool_group.setExclusive(True)
         self.tool_btns = {}
@@ -232,62 +318,62 @@ class PlayerWindow(QMainWindow):
             b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=key: self.set_map_tool(k))
             self.tool_group.addButton(b)
-            lay.addWidget(b)
+            blay.addWidget(b)
             self.tool_btns[key] = b
 
         b_party = QPushButton("Party")
         b_party.setToolTip("Center view on party tokens")
         b_party.setCursor(Qt.PointingHandCursor)
         b_party.clicked.connect(self._center_on_party_local)
-        lay.addWidget(b_party)
+        blay.addWidget(b_party)
 
-        self.btn_go_gm = QPushButton("Go to GM")
-        self.btn_go_gm.setToolTip("Quickly pan & zoom to the GM's current screen location (G)")
-        self.btn_go_gm.setCursor(Qt.PointingHandCursor)
-        self.btn_go_gm.clicked.connect(self._jump_to_gm_view)
-        lay.addWidget(self.btn_go_gm)
+        blay.addWidget(self._vsep())
 
-        self.btn_follow_gm = QPushButton("Follow GM")
-        self.btn_follow_gm.setCheckable(True)
-        self.btn_follow_gm.setChecked(bool(getattr(self.main, "mirror", True)))
-        self.btn_follow_gm.setToolTip("Lock player camera to mirror the GM's pan and zoom in real time (F)")
-        self.btn_follow_gm.setCursor(Qt.PointingHandCursor)
-        self.btn_follow_gm.toggled.connect(self._toggle_follow_gm)
-        lay.addWidget(self.btn_follow_gm)
-
-        lay.addWidget(self._vsep())
-
-        # Quick Dice Bar
         for die in ("d20", "d12", "d10", "d8", "d6", "d4"):
             bd = QPushButton(die)
             bd.setToolTip(f"Quick roll 1{die}")
             bd.setCursor(Qt.PointingHandCursor)
-            bd.setStyleSheet("padding: 4px 6px; min-width: 28px;")
+            bd.setStyleSheet("padding: 5px 8px; min-width: 30px;")
             bd.clicked.connect(lambda _=False, d=die: self._roll_from_player(f"1{d}"))
-            lay.addWidget(bd)
+            blay.addWidget(bd)
 
-        lay.addWidget(self._vsep())
+        return hud_left, hud_right, hud_bottom
 
-        # Create Character + Drawer Toggle Buttons
-        self.btn_create_char = QPushButton("+ Character")
-        self.btn_create_char.setToolTip("Create a new character and submit to the GM")
-        self.btn_create_char.setCursor(Qt.PointingHandCursor)
-        self.btn_create_char.setStyleSheet(
-            "QPushButton { background:#1d4ed8; color:#ffffff; border:1px solid #60a5fa; "
-            "border-radius:6px; padding:3px 8px; font-size:11px; font-weight:bold; }"
-            "QPushButton:hover { background:#2563eb; }"
+    def _build_empty_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("PlayerEmptyCard")
+        card.setStyleSheet(
+            "QFrame#PlayerEmptyCard {"
+            "  background: rgba(15, 22, 36, 228);"
+            "  border: 1px solid rgba(56, 189, 248, 85);"
+            "  border-radius: 14px;"
+            "}"
         )
-        self.btn_create_char.clicked.connect(lambda: self.main.open_character_creator(created_by="player", parent=self))
-        lay.addWidget(self.btn_create_char)
-
-        self.btn_drawer = QPushButton("Sheet && Dice ◀")
-        self.btn_drawer.setCheckable(True)
-        self.btn_drawer.setToolTip("Toggle Player Character Sheet & Dice Drawer (Tab)")
-        self.btn_drawer.setCursor(Qt.PointingHandCursor)
-        self.btn_drawer.clicked.connect(lambda checked: self.set_drawer_open(checked))
-        lay.addWidget(self.btn_drawer)
-
-        return hud
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(8)
+        t = QLabel("Ready to Join the Adventure")
+        t.setAlignment(Qt.AlignCenter)
+        t.setStyleSheet("color:#f8fafc; font-size:15px; font-weight:800; background:transparent;")
+        lay.addWidget(t)
+        s = QLabel("No player tokens are on the map yet.\nCreate your character now or wait for the GM to place the party.")
+        s.setAlignment(Qt.AlignCenter)
+        s.setWordWrap(True)
+        s.setStyleSheet("color:#94a3b8; font-size:12px; background:transparent;")
+        lay.addWidget(s)
+        btn = QPushButton("+ Create Your Character")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setMinimumHeight(34)
+        btn.setStyleSheet(
+            "QPushButton { background:#2563eb; color:#ffffff; border:1px solid #60a5fa; "
+            "border-radius:8px; padding:6px 16px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#1d4ed8; }"
+        )
+        btn.clicked.connect(lambda: self.main.open_character_creator(created_by="player", parent=self))
+        lay.addWidget(btn, 0, Qt.AlignCenter)
+        card.setFixedWidth(360)
+        card.adjustSize()
+        return card
 
     def _vsep(self) -> QFrame:
         sep = QFrame()
@@ -301,7 +387,7 @@ class PlayerWindow(QMainWindow):
         drawer = QFrame()
         drawer.setObjectName("PlayerDrawer")
         drawer.setStyleSheet(DRAWER_STYLE)
-        drawer.setFixedWidth(432)
+        drawer.setFixedWidth(448)
 
         lay = QVBoxLayout(drawer)
         lay.setContentsMargins(8, 8, 8, 8)
@@ -566,37 +652,45 @@ class PlayerWindow(QMainWindow):
         self.drawer.setVisible(self._drawer_open)
         self.btn_drawer.blockSignals(True)
         self.btn_drawer.setChecked(self._drawer_open)
-        self.btn_drawer.setText("Hide Tools ▶" if self._drawer_open else "Sheet && Dice ◀")
+        self.btn_drawer.setText("Hide ▶" if self._drawer_open else "Sheet ◀")
         self.btn_drawer.blockSignals(False)
         QTimer.singleShot(0, self.sync_clock)
 
-    def sync_clock(self):
+    def sync_clock(self, reposition: bool = True):
         day, time_range, label, is_night = self.main.campaign_clock.current_info()
         icon = "🌙" if is_night else "☀"
         col = "#93c5fd" if is_night else "#fde047"
         tag = "NIGHT" if is_night else "DAY"
-        self.hud_clock.setStyleSheet(f"font-weight:bold; color:{col}; padding-right:2px;")
+        if getattr(self, "_last_clock_night", None) != is_night:
+            self._last_clock_night = is_night
+            self.hud_clock.setStyleSheet(f"font-weight:700; color:{col};")
         vw = self.view.width()
-        if vw > 0 and vw < 920:
+        if vw > 0 and vw < 760:
             t_short = time_range.split("–")[0].split("-")[0].strip()
-            self.hud_clock.setText(f"{icon} D{day} · {t_short}")
+            txt = f"{icon} D{day} · {t_short}"
         else:
-            self.hud_clock.setText(f"{icon} Day {day} · {time_range} ({tag})")
-        self.hud_clock.setToolTip(f"Day {day} · {time_range} ({label} · {tag})")
-        self._position_overlays()
+            txt = f"{icon} Day {day} · {time_range} ({tag})"
+        changed = (self.hud_clock.text() != txt)
+        if changed:
+            self.hud_clock.setText(txt)
+            self.hud_clock.setToolTip(f"Day {day} · {time_range} ({label} · {tag})")
+        if reposition:
+            self._position_overlays()
 
     def sync_floor(self):
         from core.config import Floors
         flr = Floors.active
         self.hud_floor.setText(f"Floor: {flr}")
         self.hud_floor.setVisible(flr != "1F")
+        self._position_overlays()
 
     def set_iso_mode(self, enabled: bool, dm_canvas=None):
         enabled = bool(enabled)
         self.view_stack.setCurrentIndex(1 if enabled else 0)
         if enabled and dm_canvas is not None:
             self.iso_view.canvas.sync_from(dm_canvas)
-        self.hud.raise_()
+        for island in (self.hud_left, self.hud_right, self.hud_bottom):
+            island.raise_()
         if self.toast.isVisible():
             self.toast.raise_()
         self._position_overlays()
@@ -631,7 +725,13 @@ class PlayerWindow(QMainWindow):
         self.sheet_widget.bind_token(self._active_token)
 
     def refresh_players(self):
-        toks = [it for it in self.main.scene.items() if isinstance(it, TokenItem) and it.player]
+        toks = []
+        for it in list(TokenItem._instances):
+            try:
+                if it.scene() is self.main.scene and it.player:
+                    toks.append(it)
+            except RuntimeError:
+                TokenItem._instances.discard(it)
         toks.sort(key=lambda t: (t.name.lower(), id(t)))
         prev_id = id(self._active_token) if self._active_token is not None else None
         self._player_tokens = toks
@@ -653,6 +753,9 @@ class PlayerWindow(QMainWindow):
             self._active_token = toks[sel_idx]
         self.player_combo.blockSignals(False)
         self.sheet_widget.bind_token(self._active_token)
+        if hasattr(self, "empty_card"):
+            self.empty_card.setVisible(not bool(toks))
+            self._position_overlays()
 
     def sync_roll_history(self):
         self.dice_log.clear()
@@ -662,6 +765,17 @@ class PlayerWindow(QMainWindow):
     def append_roll_entry(self, entry_html: str, show_toast: bool = True):
         self.dice_log.append(entry_html)
         if show_toast:
+            low = entry_html.lower()
+            if "crit" in low or "nat 20" in low or "natural 20" in low:
+                bcol = "#22c55e"
+            elif "fumble" in low or "disaster" in low or "nat 1" in low or "natural 1" in low:
+                bcol = "#ef4444"
+            else:
+                bcol = "#38bdf8"
+            self.toast.setStyleSheet(
+                f"QFrame#RollToast {{ background: rgba(13, 19, 32, 244); "
+                f"border: 1.5px solid {bcol}; border-radius: 10px; }}"
+            )
             self.toast_label.setText(entry_html)
             self.toast.adjustSize()
             self._position_overlays()
@@ -762,7 +876,7 @@ class PlayerWindow(QMainWindow):
         try:
             if not getattr(self.main, "mirror", False):
                 self.main.ensure_frame()
-                self.main.frame.set_view_rect(rect)
+                self.main._set_frame_rect_silent(rect)
             self.view.show_rect(rect, fast=False)
         finally:
             self.main._syncing = False
@@ -784,26 +898,50 @@ class PlayerWindow(QMainWindow):
             self.btn_follow_gm.blockSignals(False)
 
     def _position_overlays(self):
-        vw = self.view.width()
-        vh = self.view.height()
+        vw = self.view_stack.width()
+        vh = self.view_stack.height()
         if vw <= 0 or vh <= 0:
             return
-        self.hud.adjustSize()
-        hw = min(vw - 20, self.hud.sizeHint().width())
-        hh = self.hud.sizeHint().height()
-        self.hud.setGeometry(max(10, (vw - hw) // 2), 10, hw, hh)
-        self.hud.raise_()
+        # Top-Left: Clock, Floor & Turn
+        self.hud_left.adjustSize()
+        lw = min(vw - 24, self.hud_left.sizeHint().width())
+        lh = self.hud_left.sizeHint().height()
+        self.hud_left.setGeometry(12, 12, lw, lh)
+        self.hud_left.raise_()
+
+        # Top-Right: Go to GM, Follow GM, + Character, Sheet Toggle
+        self.hud_right.adjustSize()
+        rw = min(vw - 24, self.hud_right.sizeHint().width())
+        rh = self.hud_right.sizeHint().height()
+        rx = max(12, vw - rw - 12)
+        ry = 12 if (12 + lw + 10 <= rx) else (12 + lh + 8)
+        self.hud_right.setGeometry(rx, ry, rw, rh)
+        self.hud_right.raise_()
+
+        # Bottom-Center Hotbar: Map Tools + Quick Dice
+        self.hud_bottom.adjustSize()
+        bw = min(vw - 24, self.hud_bottom.sizeHint().width())
+        bh = self.hud_bottom.sizeHint().height()
+        self.hud_bottom.setGeometry(max(12, (vw - bw) // 2), max(60, vh - bh - 14), bw, bh)
+        self.hud_bottom.raise_()
+
+        # Empty-map CTA card
+        if hasattr(self, "empty_card") and self.empty_card.isVisible():
+            self.empty_card.adjustSize()
+            ew, eh = self.empty_card.width(), self.empty_card.height()
+            self.empty_card.move(max(12, (vw - ew) // 2), max(64, (vh - eh) // 2))
+            self.empty_card.raise_()
 
         if self.toast.isVisible():
             tw = min(440, max(240, self.toast.sizeHint().width()))
             th = self.toast.sizeHint().height()
-            self.toast.setGeometry(14, max(60, vh - th - 16), tw, th)
+            self.toast.setGeometry(14, max(64, vh - bh - th - 26), tw, th)
             self.toast.raise_()
 
     # ------------------------------------------------------------------ Events
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.sync_clock()
+        self.sync_clock(reposition=False)
         self._position_overlays()
 
     def keyPressEvent(self, e):

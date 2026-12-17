@@ -27,53 +27,65 @@ class DockPanelsMixin:
     def build_dock(self):
         dock = QDockWidget("Tool Options", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
-        dock.setMinimumWidth(240)
-        dock.setMaximumWidth(285)
+        dock.setMinimumWidth(248)
+        dock.setMaximumWidth(300)
         self.tool_stack = QStackedWidget()
         self.tool_stack.setMinimumWidth(0)
         self.tool_dock = dock
 
         def register_page(keys, widget):
             widget.setMinimumWidth(0)
-            idx = self.tool_stack.addWidget(widget)
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            sc.setWidget(widget)
+            idx = self.tool_stack.addWidget(sc)
             for k in keys:
                 self.tool_pages[k] = idx
 
-        # 1. Select page (with Quick Start for effortless onboarding)
+        # 1. Select page (clean inspector — no duplicate buttons from top Studio Bar!)
         w_sel = QWidget()
         lay = QVBoxLayout(w_sel)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(6)
-        gb_qs = QGroupBox("Quick Start")
-        qsl = QVBoxLayout(gb_qs)
-        qsl.setSpacing(5)
-        for text, slot, accent in (
-            ("Generate World...", self.generate_state, True),
-            ("Generate Dungeon...", self.generate_dungeon_map, False),
-            ("Character Roster...", self.open_character_roster, False),
-            ("Open Player TV (F10)", self.open_player_screen, False),
-        ):
-            b = QPushButton(text)
-            if accent:
-                b.setStyleSheet("background:#1d4ed8; border-color:#3b82f6; font-weight:bold; color:#fff;")
-            b.clicked.connect(lambda _=False, sl=slot: sl())
-            qsl.addWidget(b)
-        lay.addWidget(gb_qs)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(8)
 
         gb = QGroupBox("Selection")
         gl = QVBoxLayout(gb)
-        gl.setSpacing(5)
-        info = QLabel("Click or drag to select items.\nDouble-click a token, building, pin, or door to edit/toggle.")
+        gl.setSpacing(6)
+        info = QLabel(
+            "Click or drag to select items.\n"
+            "Double-click a token, building, pin, or door to edit or toggle."
+        )
         info.setWordWrap(True)
-        info.setStyleSheet("color:#94a3b8;")
+        info.setStyleSheet("color:#94a3b8; font-size:11px; line-height:1.4;")
         gl.addWidget(info)
-        for text, slot in (("Edit Selected...", self.edit_selected),
-                           ("Save as Prefab...", self.save_selection_as_prefab),
-                           ("Delete Selected (Del)", self.view.delete_selected)):
+        for text, slot, var in (
+            ("Edit Selected...", self.edit_selected, "primary"),
+            ("Save as Prefab...", self.save_selection_as_prefab, None),
+            ("Delete Selected (Del)", self.view.delete_selected, "danger"),
+        ):
             b = QPushButton(text)
+            if var:
+                b.setProperty("variant", var)
             b.clicked.connect(lambda _=False, sl=slot: sl())
             gl.addWidget(b)
         lay.addWidget(gb)
+
+        gb_tips = QGroupBox("Quick Controls")
+        tl = QVBoxLayout(gb_tips)
+        tl.setSpacing(4)
+        tips = QLabel(
+            "<b>Scroll:</b> Zoom to cursor<br>"
+            "<b>Right / Middle Drag:</b> Pan map<br>"
+            "<b>Space + Drag:</b> Hand pan<br>"
+            "<b>Right-Click:</b> Context actions<br>"
+            "<b>F10:</b> Player Screen &nbsp;·&nbsp; <b>F9:</b> GM Notes"
+        )
+        tips.setWordWrap(True)
+        tips.setStyleSheet("color:#94a3b8; font-size:11px;")
+        tl.addWidget(tips)
+        lay.addWidget(gb_tips)
         lay.addStretch()
         register_page(["select"], w_sel)
 
@@ -481,8 +493,10 @@ class DockPanelsMixin:
 
         gb_scr = QGroupBox("Player Screen (TV)")
         sl = QVBoxLayout(gb_scr)
+        sl.setSpacing(7)
         row = QHBoxLayout()
         b_open = QPushButton("Open (F10)")
+        b_open.setProperty("variant", "primary")
         b_open.clicked.connect(lambda: self.open_player_screen())
         b_close = QPushButton("Close")
         b_close.clicked.connect(lambda: self.close_player_screen())
@@ -546,6 +560,7 @@ class DockPanelsMixin:
         vl.addWidget(self.fog_slider)
 
         b_rst = QPushButton("Reset Explored Areas")
+        b_rst.setProperty("variant", "danger")
         b_rst.clicked.connect(self.reset_explored_ui)
         vl.addWidget(b_rst)
         lay.addWidget(gb_vis)
@@ -595,12 +610,16 @@ class DockPanelsMixin:
         self.profile_info_label.setStyleSheet("color:#93c5fd; background:#14171f; border:1px solid #323848; border-radius:5px; padding:6px; font-size:11px;")
         lay.addWidget(self.profile_info_label)
 
-        for text, slot in [("Character Roster && Library...", self.open_character_roster),
-                           ("+ New Character...", lambda: self.open_character_creator(created_by="dm")),
-                           ("Zoom to Selected (Z)", self.zoom_to_selected),
-                           ("Zoom to Party (Shift+Z)", self.zoom_to_party),
-                           ("Frame Selected on TV", self.show_selected_to_players)]:
+        for text, slot, var in (
+            ("+ New Character...", lambda: self.open_character_creator(created_by="dm"), "primary"),
+            ("Character Roster && Library...", self.open_character_roster, None),
+            ("Zoom to Selected (Z)", self.zoom_to_selected, None),
+            ("Zoom to Party (Shift+Z)", self.zoom_to_party, None),
+            ("Frame Selected on TV", self.show_selected_to_players, None),
+        ):
             b = QPushButton(text)
+            if var:
+                b.setProperty("variant", var)
             b.clicked.connect(lambda _=False, sl=slot: sl())
             lay.addWidget(b)
         dock.setWidget(w)
@@ -945,7 +964,13 @@ class DockPanelsMixin:
         )
 
     def refresh_token_list(self):
-        toks = [it for it in self.scene.items() if isinstance(it, TokenItem)]
+        toks = []
+        for it in list(TokenItem._instances):
+            try:
+                if it.scene() is self.scene:
+                    toks.append(it)
+            except RuntimeError:
+                TokenItem._instances.discard(it)
         toks.sort(key=lambda t: (not t.player, t.name.lower(), id(t)))
         sig = tuple((id(t), t.name, t.player, t.color.name(), tuple(t.statuses)) for t in toks)
         if sig == getattr(self, "_token_sig", None):

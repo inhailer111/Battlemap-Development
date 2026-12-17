@@ -137,17 +137,23 @@ def stroke_near(st, pt, r):
     return any(seg_dist(pt, pts[i], pts[i + 1]) <= r for i in range(len(pts) - 1))
 
 
-def chalk_begin(pt, z):
+def chalk_begin(pt, z, pressure=None):
     if Chalk.mode == "Erase":
         chalk_move(pt, z)
         return
     two = Chalk.mode in ("Circle", "Arrow")
-    Chalk.cur = {"mode": Chalk.mode, "color": QColor(Chalk.color), "width": Chalk.width,
-                 "pts": [QPointF(pt), QPointF(pt)] if two else [QPointF(pt)]}
+    Chalk.cur = {
+        "mode": Chalk.mode,
+        "color": QColor(Chalk.color),
+        "width": Chalk.width,
+        "pts": [QPointF(pt), QPointF(pt)] if two else [QPointF(pt)],
+    }
+    if pressure is not None and not two:
+        Chalk.cur["pressures"] = [float(pressure)]
     Chalk.strokes.append(Chalk.cur)
 
 
-def chalk_move(pt, z):
+def chalk_move(pt, z, pressure=None):
     if Chalk.mode == "Erase":
         r = 14 / z
         Chalk.strokes[:] = [st for st in Chalk.strokes if not stroke_near(st, pt, r)]
@@ -159,6 +165,15 @@ def chalk_move(pt, z):
         cur["pts"][1] = QPointF(pt)
     elif (pt - cur["pts"][-1]).manhattanLength() * z >= 2:
         cur["pts"].append(QPointF(pt))
+        if pressure is not None:
+            prs = cur.get("pressures")
+            if prs is None:
+                prs = [1.0] * max(0, len(cur["pts"]) - 1)
+                cur["pressures"] = prs
+            prs.append(float(pressure))
+        elif "pressures" in cur:
+            prs = cur["pressures"]
+            prs.append(prs[-1] if prs else 1.0)
 
 
 def chalk_end():
@@ -191,6 +206,14 @@ def draw_chalk(view, p):
                 p.drawLine(b, QPointF(b.x() + head * math.cos(ang + da), b.y() + head * math.sin(ang + da)))
         elif len(pts) == 1:
             p.drawPoint(pts[0])
+        elif st.get("pressures") and len(st["pressures"]) == len(pts):
+            prs = st["pressures"]
+            for i in range(len(pts) - 1):
+                pm = 0.5 * (prs[i] + prs[i + 1])
+                spen = QPen(col, max(1.0, w * pm), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                spen.setCosmetic(True)
+                p.setPen(spen)
+                p.drawLine(pts[i], pts[i + 1])
         else:
             path = QPainterPath(pts[0])
             for q in pts[1:]:

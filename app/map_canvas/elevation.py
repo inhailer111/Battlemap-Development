@@ -263,6 +263,25 @@ def _carve_world_rivers(x_ft: float, y_ft: float, h: float, rivers) -> float:
     if not rivers:
         return h
     for rv in rivers:
+        if isinstance(rv, tuple):
+            # Pre-filtered river segment tuple: (minx, miny, maxx, maxy, x1, y1, dx, dy, l2, bank_r, bank_r2)
+            minx, miny, maxx, maxy, x1, y1, dx, dy, l2, bank_r, bank_r2 = rv
+            if x_ft < minx or x_ft > maxx or y_ft < miny or y_ft > maxy:
+                continue
+            if l2 < 1e-6:
+                d2 = (x_ft - x1) ** 2 + (y_ft - y1) ** 2
+            else:
+                u = ((x_ft - x1) * dx + (y_ft - y1) * dy) / l2
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+                px, py = x1 + u * dx, y1 + u * dy
+                d2 = (x_ft - px) ** 2 + (y_ft - py) ** 2
+            if d2 < bank_r2:
+                carve = 1.0 - math.sqrt(d2) / bank_r
+                return h - (carve * carve) * 10.0
+            continue
         bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
         if bbox is not None:
             if x_ft < bbox[0] - 80.0 or x_ft > bbox[2] + 80.0 or y_ft < bbox[1] - 80.0 or y_ft > bbox[3] + 80.0:
@@ -332,13 +351,29 @@ def collect_grading_context(scene, x0_ft: float, y0_ft: float, x1_ft: float, y1_
         if sx + r_out >= qx0 and sx - r_out <= qx1 and sy + r_out >= qy0 and sy - r_out <= qy1:
             settlements.append((sx, sy, r_in, r_out))
 
-    # 2. World rivers overlapping query region
+    # 2. World rivers overlapping query region — pre-clip to ONLY individual segments overlapping qx0..qx1!
     rivers = []
     for rv in (getattr(world, "rivers", None) or ()):
         bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
         if bbox is not None and (bbox[2] + 80.0 < qx0 or bbox[0] - 80.0 > qx1 or bbox[3] + 80.0 < qy0 or bbox[1] - 80.0 > qy1):
             continue
-        rivers.append(rv)
+        pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
+        if not pts or len(pts) < 2:
+            continue
+        r_w = float((rv.get("width", 18.0) if isinstance(rv, dict) else getattr(rv, "width", 18.0)) or 18.0)
+        bank_r = r_w * 1.35 + 12.0
+        bank_r2 = bank_r * bank_r
+        for i in range(len(pts) - 1):
+            x1, y1 = float(pts[i][0]), float(pts[i][1])
+            x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
+            minx = (x1 if x1 < x2 else x2) - bank_r
+            maxx = (x2 if x1 < x2 else x1) + bank_r
+            miny = (y1 if y1 < y2 else y2) - bank_r
+            maxy = (y2 if y1 < y2 else y1) + bank_r
+            if maxx < qx0 or minx > qx1 or maxy < qy0 or miny > qy1:
+                continue
+            dx, dy = x2 - x1, y2 - y1
+            rivers.append((minx, miny, maxx, maxy, x1, y1, dx, dy, dx * dx + dy * dy, bank_r, bank_r2))
 
     # 3. Road segments from both world highways and active-floor scene RoadItems
     road_segs = []
@@ -710,6 +745,13 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
     if z < 0.09:
         return
     if getattr(view, "_is_navigating", False):
+        # Reuse existing cached contour pixmap smoothly during zoom/pan so contours never blink out!
+        cache = getattr(view, "_contour_cache", None)
+        if cache is not None:
+            c_sig, _c_z, c_rect, c_pm = cache
+            wid = id(world) if world is not None else 0
+            if c_sig[1] == wid and c_sig[2] == Floors.active and c_rect.intersects(vr):
+                p.drawPixmap(c_rect, c_pm, QRectF(0, 0, c_pm.width(), c_pm.height()))
         return
 
     vp = view.viewport()
@@ -717,22 +759,31 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
     if vw <= 0 or vh <= 0:
         return
 
-    step_ft = 10.0 if z < 0.35 else 5.0
-    pad_u = 280.0 / z
+    # Adaptive grid stride keeps total sample count compact (~1,200-2,800 cells) so contour baking stays < 20 ms!
+    step_ft = 20.0 if z < 0.28 else (10.0 if z < 0.55 else 5.0)
+    pad_u = 90.0 / z
     scene = view.scene() if hasattr(view, "scene") else None
-    chunk_cnt = len(getattr(world, "done", ())) if world is not None else 0
-    cache_sig = (Elevation.version, id(world) if world is not None else 0, Floors.active, chunk_cnt)
+    main_win = getattr(view, "main", None)
+    is_streaming = bool(getattr(main_win, "_town_stream_keys", None))
+    # Do NOT invalidate contour cache on every 16 ms chunk-stream tick while a town is loading!
+    chunk_cnt = 0 if is_streaming else (len(getattr(world, "done", ())) if world is not None else 0)
+    use_grading = (z >= 0.30)
+    cache_sig = (Elevation.version, id(world) if world is not None else 0, Floors.active, use_grading, chunk_cnt)
     cache = getattr(view, "_contour_cache", None)
     if cache is not None:
         c_sig, c_z, c_rect, c_pm = cache
-        if (c_sig == cache_sig
-                and abs(c_z - z) <= 1e-5 * max(1.0, z) and c_rect.contains(vr)):
+        # During active town streaming, reuse any valid same-zoom contour pixmap immediately
+        sig_ok = (c_sig == cache_sig) or (is_streaming and c_sig[:4] == cache_sig[:4])
+        if sig_ok and abs(c_z - z) <= 1e-5 * max(1.0, z) and c_rect.contains(vr):
             p.drawPixmap(c_rect, c_pm, QRectF(0, 0, c_pm.width(), c_pm.height()))
             return
+    if is_streaming and cache is not None:
+        # Don't freeze the UI mid-stream; draw stale contours if overlapping, else wait until streaming pauses
+        return
 
     c_rect = vr.adjusted(-pad_u, -pad_u, pad_u, pad_u)
-    cw = max(1, min(2400, int(math.ceil(c_rect.width() * z))))
-    ch = max(1, min(1600, int(math.ceil(c_rect.height() * z))))
+    cw = max(1, min(1800, int(math.ceil(c_rect.width() * z))))
+    ch = max(1, min(1200, int(math.ceil(c_rect.height() * z))))
     pm = QPixmap(cw, ch)
     pm.fill(Qt.transparent)
 
@@ -742,16 +793,31 @@ def draw_2d_contours(view, p: QPainter, vr: QRectF, z: float, world):
     y1_ft = math.ceil(c_rect.bottom() / UNITS_PER_FT / step_ft) * step_ft
     nx = int(round((x1_ft - x0_ft) / step_ft))
     ny = int(round((y1_ft - y0_ft) / step_ft))
-    if nx <= 0 or ny <= 0 or nx * ny > 24000:
+    while nx * ny > 3600 and step_ft < 80.0:
+        step_ft *= 2.0
+        x0_ft = math.floor(c_rect.left() / UNITS_PER_FT / step_ft) * step_ft
+        y0_ft = math.floor(c_rect.top() / UNITS_PER_FT / step_ft) * step_ft
+        x1_ft = math.ceil(c_rect.right() / UNITS_PER_FT / step_ft) * step_ft
+        y1_ft = math.ceil(c_rect.bottom() / UNITS_PER_FT / step_ft) * step_ft
+        nx = int(round((x1_ft - x0_ft) / step_ft))
+        ny = int(round((y1_ft - y0_ft) / step_ft))
+    if nx <= 0 or ny <= 0 or nx * ny > 4200:
         return
 
-    # Sample content-aware height grid (smooth town hills, flat cross-section roads, wild mountain cliffs!)
-    ctx = collect_grading_context(scene, x0_ft, y0_ft, x1_ft, y1_ft, world=world)
+    # At close tactical zoom (z >= 0.30) use full content-aware building/road grading;
+    # at wide town-overview zoom (0.09..0.30) skip per-building grading loops for instant <15ms contours!
+    ctx = collect_grading_context(scene, x0_ft, y0_ft, x1_ft, y1_ft, world=world) if use_grading else None
     grid = []
-    for j in range(ny + 1):
-        fy = y0_ft + j * step_ft
-        row = [eval_content_aware_ft(x0_ft + i * step_ft, fy, world, ctx=ctx) for i in range(nx + 1)]
-        grid.append(row)
+    if ctx is not None:
+        for j in range(ny + 1):
+            fy = y0_ft + j * step_ft
+            row = [eval_content_aware_ft(x0_ft + i * step_ft, fy, world, ctx=ctx) for i in range(nx + 1)]
+            grid.append(row)
+    else:
+        for j in range(ny + 1):
+            fy = y0_ft + j * step_ft
+            row = [_smooth_grade_ft(x0_ft + i * step_ft, fy, world) + _override_at_ft(x0_ft + i * step_ft, fy) for i in range(nx + 1)]
+            grid.append(row)
 
     sx = cw / c_rect.width()
     sy = ch / c_rect.height()

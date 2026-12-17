@@ -30,6 +30,7 @@ from map_canvas.vision.renderer import (
     update_vision,
     ring,
     draw_overlay,
+    draw_overlay_for_rect,
 )
 
 __all__ = [
@@ -50,4 +51,5 @@ __all__ = [
     "update_vision",
     "ring",
     "draw_overlay",
+    "draw_overlay_for_rect",
 ]

@@ -10,10 +10,15 @@ from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsRectIte
 from PySide6.QtSvg import QSvgRenderer
 from core.config import (
     CELL, UNITS_PER_FT, ROAD_STYLES, BUILDING_KINDS, FENCE_STYLES,
-    STATUS_COLORS, TERRAIN, Zoom, Tokens,
+    STATUS_COLORS, TERRAIN, Zoom, Tokens, is_player_paint,
 )
 from core.math_utils import Snap, snap_point_to_grid
 from map_canvas.authoring_items import HazardItem, PinItem, draw_structural_hp_badge
+from map_canvas.textures import (
+    TERRAIN_EDGE_COLORS, TERRAIN_INNER_RIM, ROAD_EDGE_SPEC,
+    get_terrain_brush, get_road_brush, get_roof_brush, get_floor_brush,
+    get_building_roof_pixmap, get_label_pixmap,
+)
 
 
 _VISION_CLS = None
@@ -83,7 +88,7 @@ def _shared_pens():
 # ----------------------------------------------------------------------------- items
 class PlayerSafe:
     def paint(self, p, option, widget=None):
-        if widget is not None and widget.property("player_view"):
+        if is_player_paint(widget):
             if hidden_in_fog(self):
                 return
             option = QStyleOptionGraphicsItem(option)
@@ -125,14 +130,22 @@ class UnderlayItem(QGraphicsItem):
 
 
 class StrokeItem(PlayerSafe, QGraphicsPathItem):
-    def __init__(self, pts, color, width, fill=False):
+    def __init__(self, pts, color, width, fill=False, pressures=None):
         super().__init__()
         self.pts = [QPointF(p) for p in pts]
         self.color, self.width, self.fill = QColor(color), width, fill
+        self.pressures = [float(pr) for pr in pressures] if pressures else None
         self.floor = "1F"
         self.setFlags(QGraphicsItem.ItemIsSelectable | QGraphicsItem.ItemIsMovable)
         self.setZValue(5)
         self.rebuild()
+
+    def boundingRect(self):
+        br = super().boundingRect()
+        if self.pressures and not self.fill:
+            pad = max(4.0, float(self.width) * 1.1)
+            return br.adjusted(-pad, -pad, pad, pad)
+        return br
 
     def rebuild(self):
         path = QPainterPath()
@@ -149,15 +162,45 @@ class StrokeItem(PlayerSafe, QGraphicsPathItem):
         else:
             self.setBrush(Qt.NoBrush)
 
-    def add_point(self, p):
+    def add_point(self, p, pressure=None):
         self.pts.append(QPointF(p))
+        if pressure is not None:
+            if self.pressures is None:
+                self.pressures = [1.0] * max(0, len(self.pts) - 1)
+            self.pressures.append(float(pressure))
+        elif self.pressures is not None:
+            self.pressures.append(self.pressures[-1] if self.pressures else 1.0)
         path = self.path()
         path.lineTo(p)
         self.setPath(path)
 
+    def paint(self, p, option, widget=None):
+        if is_player_paint(widget) and hidden_in_fog(self):
+            return
+        if self.pressures and not self.fill and len(self.pts) >= 2 and len(self.pressures) == len(self.pts):
+            p.save()
+            p.setBrush(Qt.NoBrush)
+            base_w = float(self.width)
+            col = self.color
+            for i in range(len(self.pts) - 1):
+                pm = 0.5 * (self.pressures[i] + self.pressures[i + 1])
+                sw = max(0.75, base_w * pm)
+                p.setPen(QPen(col, sw, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawLine(self.pts[i], self.pts[i + 1])
+            if self.isSelected() and not is_player_paint(widget):
+                sel_pen = QPen(QColor("#38bdf8"), 1.5, Qt.DashLine)
+                sel_pen.setCosmetic(True)
+                p.setPen(sel_pen)
+                p.drawPath(self.path())
+            p.restore()
+            return
+        super().paint(p, option, widget)
+
     def to_dict(self):
         d = {"type": "stroke", "color": self.color.name(), "width": self.width, "fill": self.fill,
              "x": self.pos().x(), "y": self.pos().y(), "pts": [[p.x(), p.y()] for p in self.pts]}
+        if self.pressures and len(self.pressures) == len(self.pts):
+            d["pressures"] = [round(float(pr), 2) for pr in self.pressures]
         if getattr(self, "floor", "1F") != "1F":
             d["floor"] = self.floor
         return d
@@ -277,14 +320,17 @@ class TokenItem(Snappy, QGraphicsItem):
         return p
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
-        # Hide non-player infected/NPC tokens at wide state/county macro zoom (party tokens always stay visible!)
-        if not self.player and (Zoom.tv if on_tv else Zoom.dm) < 0.015:
+        on_tv = is_player_paint(widget)
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
+        # Hide non-player infected/NPC tokens only at wide state/county macro zoom (party tokens always stay visible!)
+        if not self.player and cur_z < 0.015:
             return
         if (on_tv and _vision().fog_on and not self.player
                 and not _vision().visible.contains(self.center())):
             return
-        p.setRenderHint(QPainter.Antialiasing)
+        if not is_nav:
+            p.setRenderHint(QPainter.Antialiasing)
         d = self.size * CELL
         c = QPointF(d / 2, d / 2)
         if self.aura_ft > 0:
@@ -321,13 +367,19 @@ class TokenItem(Snappy, QGraphicsItem):
             lum = 0.299 * self.color.red() + 0.587 * self.color.green() + 0.114 * self.color.blue()
             p.setPen(QColor("#111") if lum > 150 else QColor("#fff"))
             if self.initials:
-                font = QFont()
-                font.setBold(True)
-                px = int(r.height() * 0.42)
-                font.setPixelSize(px)
-                while px > 6 and QFontMetricsF(font).horizontalAdvance(self.initials) > r.width() * 0.8:
-                    px -= 1
+                ini_key = (self.initials, int(r.height()), int(r.width()))
+                ic = getattr(self, "_ini_font_cache", None)
+                if ic is None or ic[0] != ini_key:
+                    font = QFont()
+                    font.setBold(True)
+                    px = int(r.height() * 0.42)
                     font.setPixelSize(px)
+                    while px > 6 and QFontMetricsF(font).horizontalAdvance(self.initials) > r.width() * 0.8:
+                        px -= 1
+                        font.setPixelSize(px)
+                    self._ini_font_cache = (ini_key, font)
+                else:
+                    font = ic[1]
                 p.setFont(font)
                 p.drawText(r, Qt.AlignCenter, self.initials)
         if self.player:
@@ -375,16 +427,28 @@ class TokenItem(Snappy, QGraphicsItem):
             p.drawText(abox, Qt.AlignCenter, atxt)
         if self.name and k == 1.0:
             font = QFont()
-            font.setPixelSize(13)
+            font.setBold(True)
+            font.setPixelSize(12)
             p.setFont(font)
             fm = QFontMetricsF(font)
-            text = fm.elidedText(self.name, Qt.ElideRight, d + CELL - 14)
-            w = fm.horizontalAdvance(text) + 10
-            box = QRectF((d - w) / 2, d + 2, w, 18)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(255, 255, 255, 215))
-            p.drawRoundedRect(box, 5, 5)
-            p.setPen(QColor("#111"))
+            text = fm.elidedText(self.name, Qt.ElideRight, d + CELL - 10)
+            w = fm.horizontalAdvance(text) + 14
+            box = QRectF((d - w) / 2, d + 3, w, 19)
+            view_dark = True
+            if widget is not None and widget.parent() is not None:
+                view_dark = bool(getattr(widget.parent(), "dark", True))
+            if view_dark:
+                border_col = QColor(self.color)
+                border_col.setAlpha(185)
+                p.setPen(QPen(border_col, 1.2))
+                p.setBrush(QColor(13, 18, 30, 232))
+                p.drawRoundedRect(box, 6, 6)
+                p.setPen(QColor("#f8fafc"))
+            else:
+                p.setPen(QPen(QColor(15, 23, 42, 60), 1.0))
+                p.setBrush(QColor(255, 255, 255, 230))
+                p.drawRoundedRect(box, 6, 6)
+                p.setPen(QColor("#0f172a"))
             p.drawText(box, Qt.AlignCenter, text)
         p.restore()
 
@@ -422,10 +486,218 @@ class RoadItem(PolyItem):
     _STYLE_ALIASES = {
         "Asphalt": "Paved",
     }
+    _STYLE_DRAW_ORDER = ("Dirt", "Cobblestone", "Paved")
+    _instances = weakref.WeakSet()
+    _active_view = None
+    _paint_rect_override = None
+    _paint_epoch = 0
+    _drawn_epoch = -1
+    _batch_pen_cache = {}
 
     def __init__(self, pts, style="Paved", width=20):
         super().__init__(pts, self._resolve_style_name(style), width)
         self.setZValue(-5)
+        RoadItem._instances.add(self)
+
+    @classmethod
+    def begin_view_paint(cls, view, paint_rect=None):
+        """Mark the start of a view's paint cycle so same-type roads composite seamlessly in one layered batch."""
+        cls._active_view = view
+        cls._paint_rect_override = paint_rect
+        cls._paint_epoch += 1
+        cls._drawn_epoch = -1
+
+    @classmethod
+    def _get_batch_pens(cls, style_name: str, w_key: float, mode: str):
+        pkey = (style_name, w_key, mode)
+        pens = cls._batch_pen_cache.get(pkey)
+        if pens is not None:
+            return pens
+        if len(cls._batch_pen_cache) > 256:
+            cls._batch_pen_cache.clear()
+        st = ROAD_STYLES.get(style_name) or next(iter(ROAD_STYLES.values()))
+        st_color = QColor(st[0])
+        if mode == "nav":
+            pens = (QPen(st_color, w_key, Qt.SolidLine, Qt.FlatCap, Qt.BevelJoin),)
+        elif mode == "macro":
+            pens = (QPen(st_color, w_key, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin),)
+        elif mode == "flat2":
+            o_hex, o_alp, o_ext, *_ = ROAD_EDGE_SPEC.get(style_name, ROAD_EDGE_SPEC["Paved"])
+            o_col = QColor(o_hex)
+            o_col.setAlpha(o_alp)
+            outer_pen = QPen(o_col, w_key + o_ext, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            fill_pen = QPen(st_color, w_key, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            pens = (outer_pen, fill_pen)
+        else:
+            o_hex, o_alp, o_ext, i_hex, i_alp, i_ext = ROAD_EDGE_SPEC.get(
+                style_name, ROAD_EDGE_SPEC["Paved"]
+            )
+            o_col = QColor(o_hex)
+            o_col.setAlpha(o_alp)
+            i_col = QColor(i_hex)
+            i_col.setAlpha(i_alp)
+            outer_pen = QPen(o_col, w_key + o_ext, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            bevel_pen = QPen(i_col, w_key + i_ext, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            tex_pen = QPen(get_road_brush(style_name, low_res=False), w_key, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            rut_outer = None
+            rut_inner = None
+            if style_name == "Dirt":
+                rut_outer = QPen(QColor(68, 46, 24, 68), max(6.0, w_key * 0.62), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                rut_inner = QPen(QColor(156, 134, 88, 62), max(3.0, w_key * 0.24), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            pens = (outer_pen, bevel_pen, tex_pen, rut_outer, rut_inner)
+        cls._batch_pen_cache[pkey] = pens
+        return pens
+
+    @classmethod
+    def _paint_merged_roads(cls, p, view, anchor_pos: QPointF, on_tv: bool, cur_z: float, is_nav: bool):
+        """Render all visible opaque roads grouped by road type in strict layered passes.
+
+        Drawing all outer curbs -> inner bevels -> world-aligned road textures -> wheel ruts -> center stripes
+        per road style seamlessly fuses overlapping/intersecting roads of the same type into one continuous
+        surface with zero internal curb seams or rounded endcaps, while keeping different road types distinct.
+        """
+        sc = view.scene()
+        if sc is None:
+            return
+        base_vr = cls._paint_rect_override
+        if base_vr is None:
+            base_vr = view.mapToScene(view.viewport().rect()).boundingRect()
+        vr = base_vr.adjusted(-180.0, -180.0, 180.0, 180.0)
+        z = max(1e-6, p.worldTransform().m11())
+        min_w = 3.0 / z
+
+        # Group visible roads by normalized style -> quantized width -> merged world-space QPainterPath
+        by_style = {}
+        for rd in list(cls._instances):
+            try:
+                if rd.scene() is not sc or not rd.isVisible() or rd.opacity() < 0.99:
+                    continue
+                if not vr.intersects(rd.sceneBoundingRect()):
+                    continue
+                rpath = rd.path()
+                if rpath.isEmpty():
+                    continue
+                rpos = rd.pos()
+                sname = cls._resolve_style_name(rd.style)
+                w_eff = max(rd.width * UNITS_PER_FT, min_w)
+                w_key = round(w_eff, 1)
+                w_raw = rd.width * UNITS_PER_FT
+            except RuntimeError:
+                cls._instances.discard(rd)
+                continue
+
+            sb = by_style.get(sname)
+            if sb is None:
+                sb = {}
+                by_style[sname] = sb
+            entry = sb.get(w_key)
+            if entry is None:
+                mp = QPainterPath()
+                entry = [mp, w_raw]
+                sb[w_key] = entry
+            else:
+                if w_raw > entry[1]:
+                    entry[1] = w_raw
+            if not rpos.isNull():
+                entry[0].addPath(rpath.translated(rpos))
+            else:
+                entry[0].addPath(rpath)
+
+        if not by_style:
+            return
+
+        # Order styles cleanly: Dirt underneath -> Cobblestone -> Paved on top -> any custom styles
+        ordered_styles = [s for s in cls._STYLE_DRAW_ORDER if s in by_style]
+        for s in by_style:
+            if s not in ordered_styles:
+                ordered_styles.append(s)
+
+        _, mid_pen, *_ = _shared_pens()
+        p.save()
+        if not anchor_pos.isNull():
+            p.translate(-anchor_pos)
+        p.setBrush(Qt.NoBrush)
+
+        for sname in ordered_styles:
+            width_map = by_style[sname]
+            st_meta = ROAD_STYLES.get(sname) or next(iter(ROAD_STYLES.values()))
+            is_dashed = bool(st_meta[1])
+
+            if cur_z < 0.045:
+                mode = "nav" if is_nav else "macro"
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    (flat_pen,) = cls._get_batch_pens(sname, w_key, mode)
+                    p.setPen(flat_pen)
+                    p.drawPath(mpath)
+                if is_dashed and not is_nav:
+                    for _wk, (mpath, w_raw) in width_map.items():
+                        if w_raw * z >= 6.0:
+                            p.setPen(mid_pen)
+                            p.drawPath(mpath)
+            elif is_nav or cur_z < 0.14:
+                # Pass 1: ALL outer curbs for this road type
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    outer_pen, _ = cls._get_batch_pens(sname, w_key, "flat2")
+                    p.setPen(outer_pen)
+                    p.drawPath(mpath)
+                # Pass 2: ALL road fills for this road type (buries internal intersection curbs!)
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    _, fill_pen = cls._get_batch_pens(sname, w_key, "flat2")
+                    p.setPen(fill_pen)
+                    p.drawPath(mpath)
+                # Pass 3: Dashed center lines on top
+                if is_dashed:
+                    for _wk, (mpath, w_raw) in width_map.items():
+                        if w_raw * z >= 6.0:
+                            p.setPen(mid_pen)
+                            p.drawPath(mpath)
+            else:
+                # Close street/combat zoom (>= 0.14): full multi-pass layered textures in shared world coords!
+                # Pass 1: ALL outer curbs/edges for this road type (antialiased outer silhouette)
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    outer_pen = cls._get_batch_pens(sname, w_key, "tex")[0]
+                    p.setPen(outer_pen)
+                    p.drawPath(mpath)
+                # Interior passes sit strictly inside the antialiased outer curb — disabling AA here
+                # cuts Qt software-rasterizer textured stroke cost in half with identical crisp edges!
+                was_aa = bool(p.renderHints() & QPainter.Antialiasing)
+                if was_aa:
+                    p.setRenderHint(QPainter.Antialiasing, False)
+                # Pass 2: ALL inner curb bevels for this road type
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    if w_key * z >= 10.0:
+                        bevel_pen = cls._get_batch_pens(sname, w_key, "tex")[1]
+                        p.setPen(bevel_pen)
+                        p.drawPath(mpath)
+                # Pass 3: ALL world-aligned textured road surfaces for this road type (seamless unified surface!)
+                for w_key, (mpath, _w_raw) in width_map.items():
+                    tex_pen = cls._get_batch_pens(sname, w_key, "tex")[2]
+                    p.setPen(tex_pen)
+                    p.drawPath(mpath)
+                # Pass 4: Dirt wheel ruts (all outer ruts, then all inner ruts)
+                if sname == "Dirt":
+                    for w_key, (mpath, _w_raw) in width_map.items():
+                        if w_key * z >= 14.0:
+                            rut_outer = cls._get_batch_pens(sname, w_key, "tex")[3]
+                            if rut_outer is not None:
+                                p.setPen(rut_outer)
+                                p.drawPath(mpath)
+                    for w_key, (mpath, _w_raw) in width_map.items():
+                        if w_key * z >= 14.0:
+                            rut_inner = cls._get_batch_pens(sname, w_key, "tex")[4]
+                            if rut_inner is not None:
+                                p.setPen(rut_inner)
+                                p.drawPath(mpath)
+                if was_aa:
+                    p.setRenderHint(QPainter.Antialiasing, True)
+                # Pass 5: Dashed center lane markings on top of merged road surface (antialiased)
+                if is_dashed:
+                    for _wk, (mpath, w_raw) in width_map.items():
+                        if w_raw * z >= 6.0:
+                            p.setPen(mid_pen)
+                            p.drawPath(mpath)
+
+        p.restore()
 
     @classmethod
     def _resolve_style_name(cls, style):
@@ -447,21 +719,64 @@ class RoadItem(PolyItem):
         d["width_ft"] = d.pop("width")
         return d
 
+    def _sync_road_cache_mode(self):
+        # Avoid DeviceCoordinateCache thrashing across scroll-wheel zoom ticks;
+        # fast-nav 1-pass strokes + cached pens render faster with zero offscreen QPixmap reallocation.
+        if self.cacheMode() != QGraphicsItem.CacheMode.NoCache:
+            self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+
+    def rebuild(self):
+        self.prepareGeometryChange()
+        super().rebuild()
+        self._brect = super().boundingRect().adjusted(-18.0, -18.0, 18.0, 18.0)
+        self._sync_road_cache_mode()
+
+    def itemChange(self, change, value):
+        return super().itemChange(change, value)
+
     def style_pen(self):
         st = self._road_style()
         self._st_color = QColor(st[0])
         self._st_dashed = bool(st[1])
         self._cached_w_key = None
         self._cached_road_pen = None
+        self._cached_tex_key = None
+        self._cached_tex_pens = None
+        self.prepareGeometryChange()
         self.setPen(QPen(self._st_color, self.width * UNITS_PER_FT,
                          Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         self.setBrush(Qt.NoBrush)
+        self._brect = super().boundingRect().adjusted(-18.0, -18.0, 18.0, 18.0)
+        self._sync_road_cache_mode()
+
+    def boundingRect(self):
+        br = getattr(self, "_brect", None)
+        if br is None:
+            br = super().boundingRect().adjusted(-18.0, -18.0, 18.0, 18.0)
+            self._brect = br
+        return br
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
+        on_tv = is_player_paint(widget)
         cur_z = Zoom.tv if on_tv else Zoom.dm
         if cur_z < 0.014:
             return
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
+
+        # Layered same-type road compositing: render all visible opaque roads together once per paint cycle
+        view = (widget.parent() if widget is not None else None) or RoadItem._active_view
+        if self.opacity() >= 0.99 and view is not None and RoadItem._paint_epoch > 0:
+            if RoadItem._drawn_epoch != RoadItem._paint_epoch:
+                RoadItem._drawn_epoch = RoadItem._paint_epoch
+                RoadItem._paint_merged_roads(p, view, self.pos(), on_tv, cur_z, is_nav)
+            if self.isSelected() and not on_tv:
+                sel_pen = _shared_pens()[0]
+                p.setBrush(Qt.NoBrush)
+                p.setPen(sel_pen)
+                p.drawPath(self.shape())
+            return
+
+        # Fallback single-item render (e.g., semi-transparent 1F ghost road when editing upper floors)
         st_color = getattr(self, "_st_color", None)
         if st_color is None:
             st = self._road_style()
@@ -469,18 +784,48 @@ class RoadItem(PolyItem):
             self._st_dashed = bool(st[1])
             self._cached_w_key = None
             self._cached_road_pen = None
+            self._cached_tex_key = None
+            self._cached_tex_pens = None
         z = p.worldTransform().m11()
         p.setBrush(Qt.NoBrush)
         w = max(self.width * UNITS_PER_FT, 3.0 / max(1e-6, z))
         w_key = round(w, 1)
-        if self._cached_w_key != w_key or self._cached_road_pen is None:
-            self._cached_w_key = w_key
-            self._cached_road_pen = QPen(st_color, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(self._cached_road_pen)
         path = self.path()
-        p.drawPath(path)
+
+        if is_nav or cur_z < 0.045:
+            nav_k = (w_key, is_nav)
+            if self._cached_w_key != nav_k or self._cached_road_pen is None:
+                self._cached_w_key = nav_k
+                cap = Qt.FlatCap if is_nav else Qt.RoundCap
+                join = Qt.BevelJoin if is_nav else Qt.RoundJoin
+                self._cached_road_pen = QPen(st_color, w, Qt.SolidLine, cap, join)
+            p.setPen(self._cached_road_pen)
+            p.drawPath(path)
+            if is_nav:
+                return
+        elif cur_z < 0.14:
+            outer_pen, fill_pen = RoadItem._get_batch_pens(self.style, w_key, "flat2")
+            p.setPen(outer_pen)
+            p.drawPath(path)
+            p.setPen(fill_pen)
+            p.drawPath(path)
+        else:
+            outer_pen, bevel_pen, tex_pen, rut_outer, rut_inner = RoadItem._get_batch_pens(self.style, w_key, "tex")
+            p.setPen(outer_pen)
+            p.drawPath(path)
+            if w * z >= 10.0:
+                p.setPen(bevel_pen)
+                p.drawPath(path)
+            p.setPen(tex_pen)
+            p.drawPath(path)
+            if rut_outer is not None and w * z >= 14.0:
+                p.setPen(rut_outer)
+                p.drawPath(path)
+                p.setPen(rut_inner)
+                p.drawPath(path)
+
         sel_pen, mid_pen, *_ = _shared_pens()
-        if self.isSelected() and not (widget is not None and widget.property("player_view")):
+        if self.isSelected() and not on_tv:
             p.setPen(sel_pen)
             p.drawPath(self.shape())
         if self._st_dashed and self.width * UNITS_PER_FT * z >= 6.0:
@@ -535,12 +880,15 @@ class FenceItem(PolyItem):
         return st.createStroke(self.path())
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
-        if (Zoom.tv if on_tv else Zoom.dm) < 0.025:
+        on_tv = is_player_paint(widget)
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
+        if cur_z < 0.025:
             return
         if on_tv and hidden_in_fog(self):
             return
-        p.setRenderHint(QPainter.Antialiasing)
+        if not is_nav:
+            p.setRenderHint(QPainter.Antialiasing)
         if self.hp_max > 0 and self.hp_cur <= 0:
             breach_pen = QPen(QColor("#ef4444"), max(3, self.pen().widthF() * 0.7), Qt.DashLine, Qt.RoundCap)
             p.setPen(breach_pen)
@@ -548,7 +896,7 @@ class FenceItem(PolyItem):
             p.drawPath(self.path())
         else:
             super().paint(p, option, widget)
-            if self.style == "Wood":
+            if self.style == "Wood" and cur_z >= 0.12:
                 n = max(1, round(self.path().length() / (CELL / 2 * self.width)))
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor("#4a2f17"))
@@ -557,7 +905,7 @@ class FenceItem(PolyItem):
             elif self.style == "Stone wall":
                 p.setPen(QPen(QColor("#bdbdbd"), 4 * self.width, Qt.SolidLine, Qt.RoundCap))
                 p.drawPath(self.path())
-        if self.hp_max > 0 and self.path().length() > 0:
+        if self.hp_max > 0 and not is_nav and self.path().length() > 0:
             draw_structural_hp_badge(p, self.path().pointAtPercent(0.5), self.hp_cur, self.hp_max)
 
 
@@ -644,12 +992,15 @@ class DoorWallItem(QGraphicsPathItem):
         return d
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
-        if (Zoom.tv if on_tv else Zoom.dm) < 0.025:
+        on_tv = is_player_paint(widget)
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
+        if cur_z < 0.025:
             return
         if on_tv and hidden_in_fog(self):
             return
-        p.setRenderHint(QPainter.Antialiasing)
+        if not is_nav:
+            p.setRenderHint(QPainter.Antialiasing)
         breached = (self.hp_max > 0 and self.hp_cur <= 0)
         if self.kind == "door":
             color = QColor("#ef4444") if breached else (QColor("#22c55e") if self.is_open else QColor("#f59e0b"))
@@ -686,6 +1037,9 @@ BUILDING_STATUS_STYLES = {
 
 
 class BuildingItem(QGraphicsItem):
+    _START_ZONE_ITEMS = weakref.WeakSet()
+    _PAINT_CACHE_BY_KIND = {}
+
     def __init__(self, kind, w, h, label="", interior_done=False, zone="", angle=0.0, height_ft=0.0,
                  start_zone_job="", start_zone_color="", status_tag=""):
         super().__init__()
@@ -694,17 +1048,69 @@ class BuildingItem(QGraphicsItem):
         self.angle = float(angle or 0.0)
         self.height_ft = float(height_ft or 0.0)
         self.interior_done = bool(interior_done)
-        self.start_zone_job = str(start_zone_job or "")
+        self._start_zone_job = str(start_zone_job or "")
         self.start_zone_color = str(start_zone_color or "")
         self.status_tag = str(status_tag or "")
-        self.has_player_inside = False
+        self._has_player_inside = False
         self.floor = "1F"
-        self._brect = QRectF(-22.0, -22.0, w + 44.0, h + 44.0) if self.start_zone_job else QRectF(-4.0, -4.0, w + 8.0, h + 8.0)
+        self._r_full = QRectF(0.0, 0.0, w, h)
+        self._geom_ready = False
+        self._brect = QRectF(-160.0, -160.0, w + 320.0, h + 320.0) if self._start_zone_job else QRectF(-6.0, -6.0, w + 18.0, h + 18.0)
+        self._refresh_paint_cache()
         self.setFlags(ENV_FLAGS)
-        self.setZValue(2)
+        self.setZValue(3.5 if self._start_zone_job else 2)
         if abs(self.angle) > 1e-4:
             self.setTransformOriginPoint(w / 2.0, h / 2.0)
             self.setRotation(self.angle)
+        if self._start_zone_job:
+            BuildingItem._START_ZONE_ITEMS.add(self)
+        self._sync_building_cache_mode()
+
+    @property
+    def start_zone_job(self):
+        return self._start_zone_job
+
+    @start_zone_job.setter
+    def start_zone_job(self, val):
+        nv = str(val or "")
+        if nv != self._start_zone_job:
+            self.prepareGeometryChange()
+            self._start_zone_job = nv
+            if nv:
+                BuildingItem._START_ZONE_ITEMS.add(self)
+            else:
+                BuildingItem._START_ZONE_ITEMS.discard(self)
+            if hasattr(self, "_r_full"):
+                self._refresh_geom_cache()
+            else:
+                w, h = self.w, self.h
+                self._brect = QRectF(-160.0, -160.0, w + 320.0, h + 320.0) if nv else QRectF(-6.0, -6.0, w + 18.0, h + 18.0)
+            self._sync_building_cache_mode()
+            self.update()
+
+    @property
+    def has_player_inside(self):
+        return self._has_player_inside
+
+    @has_player_inside.setter
+    def has_player_inside(self, val):
+        nv = bool(val)
+        if nv != self._has_player_inside:
+            self._has_player_inside = nv
+            self._sync_building_cache_mode()
+            self.update()
+
+    def _sync_building_cache_mode(self):
+        # Never use DeviceCoordinateCache on buildings: it double-caches pre-composited roof pixmaps
+        # and reallocates ~1,100 offscreen QPixmaps on every single scroll-wheel zoom tick!
+        if self.cacheMode() != QGraphicsItem.CacheMode.NoCache:
+            self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+
+    def itemChange(self, change, value):
+        res = super().itemChange(change, value)
+        if change == QGraphicsItem.ItemSelectedHasChanged:
+            self._sync_building_cache_mode()
+        return res
 
     def world_corners(self):
         if abs(self.angle) <= 1e-4:
@@ -745,6 +1151,7 @@ class BuildingItem(QGraphicsItem):
         if "height_ft" in d:
             self.height_ft = float(d["height_ft"] or 0.0)
         self._refresh_paint_cache()
+        self._sync_building_cache_mode()
         self.update()
 
     def set_rect(self, r):
@@ -756,18 +1163,24 @@ class BuildingItem(QGraphicsItem):
 
     def _refresh_geom_cache(self):
         w, h = self.w, self.h
-        self._brect = QRectF(-22.0, -22.0, w + 44.0, h + 44.0) if self.start_zone_job else QRectF(-4.0, -4.0, w + 8.0, h + 8.0)
+        self._brect = QRectF(-160.0, -160.0, w + 320.0, h + 320.0) if self._start_zone_job else QRectF(-6.0, -6.0, w + 18.0, h + 18.0)
         self._r_full = QRectF(0, 0, w, h)
+        self._r_sh_bot = QRectF(6.0, h, w, 7.0)
+        self._r_sh_right = QRectF(w, 7.0, 6.0, max(0.0, h - 7.0))
+        self._is_vert_ridge = w < h
         if w >= h:
             self._r_half1 = QRectF(0, 0, w, h * 0.5)
             self._r_half2 = QRectF(0, h * 0.5, w, h * 0.5)
-            self._ridge_line = QLineF(8, h * 0.5, w - 8, h * 0.5)
+            self._ridge_line = QLineF(6, h * 0.5, w - 6, h * 0.5)
+            self._ridge_hi_line = QLineF(6, h * 0.5 - 1.5, w - 6, h * 0.5 - 1.5)
         else:
             self._r_half1 = QRectF(0, 0, w * 0.5, h)
             self._r_half2 = QRectF(w * 0.5, 0, w * 0.5, h)
-            self._ridge_line = QLineF(w * 0.5, 8, w * 0.5, h - 8)
+            self._ridge_line = QLineF(w * 0.5, 6, w * 0.5, h - 6)
+            self._ridge_hi_line = QLineF(w * 0.5 - 1.5, 6, w * 0.5 - 1.5, h - 6)
         self._r_door = QRectF(w * 0.5 - 20, h - 6, 40, 12) if w >= 60 else None
         self._elided_cache = None
+        self._geom_ready = True
 
     def to_dict(self):
         d = {"type": "building", "kind": self.kind, "label": self.label, "zone": self.zone,
@@ -865,37 +1278,52 @@ class BuildingItem(QGraphicsItem):
         return QColor("#888888")
 
     def _refresh_paint_cache(self):
-        base = self._base_color()
-        self._c_base = base
-        self._c_light = base.lighter(115)
-        self._c_dark = base.darker(115)
-        self._c_ridge_pen = QPen(base.darker(160), 1.5)
-        self._c_ridge_pen.setCosmetic(True)
-        lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
-        self._c_label_pen = QPen(QColor("#111") if lum > 150 else QColor("#fff"))
+        k_key = str(self.kind)
+        cached = BuildingItem._PAINT_CACHE_BY_KIND.get(k_key)
+        if cached is None:
+            base = self._base_color()
+            bhex = base.name()
+            light = base.lighter(115)
+            dark = base.darker(115)
+            r_pen = QPen(base.darker(175), 2.4)
+            r_pen.setCosmetic(True)
+            rh_pen = QPen(base.lighter(135), 1.1)
+            rh_pen.setCosmetic(True)
+            lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
+            l_pen = QPen(QColor("#111") if lum > 150 else QColor("#fff"))
+            cached = (base, bhex, light, dark, r_pen, rh_pen, l_pen)
+            BuildingItem._PAINT_CACHE_BY_KIND[k_key] = cached
+        (self._c_base, self._c_base_hex, self._c_light, self._c_dark,
+         self._c_ridge_pen, self._c_ridge_hi_pen, self._c_label_pen) = cached
         self._elided_cache = None
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
+        on_tv = is_player_paint(widget)
         cur_z = Zoom.tv if on_tv else Zoom.dm
-        # Macro state/county overview LOD cull: sub-pixel buildings are represented by draw_world town footprints
-        if cur_z < 0.014 and (on_tv or not self.start_zone_job):
+        # Macro state/county overview LOD cull: sub-pixel buildings are represented by draw_world footprints & Starting Town beacon
+        if cur_z < 0.014:
             return
         if on_tv and hidden_in_fog(self):
             return
-        if not hasattr(self, "_c_base"):
-            self._refresh_paint_cache()
-        if not hasattr(self, "_r_full"):
-            self._refresh_geom_cache()
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
 
-        # Fast mid-zoom LOD path (town overview 0.014..0.075): 2 Qt calls instead of 14 for ordinary roofs!
-        if cur_z < 0.075 and not self.has_player_inside and not self.start_zone_job and not self.status_tag and not (self.isSelected() and not on_tv):
-            p.fillRect(self._r_full, self._c_base)
+        # Town overview LOD (0.014..0.075) or low-res off-screen surround buffer: crisp building footprint + roof ridge + outline
+        if (cur_z < 0.075 or Zoom.baking_surround) and not self._has_player_inside and not (self._start_zone_job and not on_tv) and not self.status_tag and not (self.isSelected() and not on_tv):
+            if Zoom.baking_surround:
+                if not self._geom_ready:
+                    self._refresh_geom_cache()
+                p.fillRect(self._r_half1, self._c_light)
+                p.fillRect(self._r_half2, self._c_dark)
+            else:
+                p.fillRect(self._r_full, self._c_base)
             _, _, wall_def, _, _, _ = _shared_pens()
             p.setBrush(Qt.NoBrush)
             p.setPen(wall_def)
             p.drawRect(self._r_full)
             return
+
+        if not self._geom_ready:
+            self._refresh_geom_cache()
 
         w, h = self.w, self.h
         wt = p.worldTransform()
@@ -906,7 +1334,7 @@ class BuildingItem(QGraphicsItem):
         local_vis = None
         peering_in = False
         # Only carve window-peeking roof clips on buildings that actually have generated interiors/windows!
-        if (not self.has_player_inside) and self.interior_done and vis.fog_on and not vis.visible_bbox.isEmpty():
+        if (not self._has_player_inside) and self.interior_done and vis.fog_on and not vis.visible_bbox.isEmpty():
             # Ultra-fast AABB early-out rejects ~98% of buildings without touching QPainterPath!
             if vis.visible_bbox.intersects(self.sceneBoundingRect()):
                 if abs(self.angle) > 1e-4:
@@ -916,30 +1344,45 @@ class BuildingItem(QGraphicsItem):
                     local_vis = vis.visible.translated(-self.pos())
                 peering_in = local_vis.intersects(QRectF(2, 2, max(1.0, w - 4), max(1.0, h - 4)))
 
+        low_res = is_nav or (cur_z < 0.16)
+
         if self.has_player_inside or peering_in:
             canon = self._KIND_COLOR_ALIASES.get(str(self.kind).lower(), self.kind)
-            floor_col = QColor("#3b2f26") if canon in ("House", "Inn", "Shop", "Barn") else QColor("#374151")
-            p.fillRect(self._r_full, floor_col)
-            plank_pen = QPen(floor_col.darker(125), 1)
-            plank_pen.setCosmetic(True)
-            p.setPen(plank_pen)
-            step_p = 2.5 * UNITS_PER_FT
-            y_p = step_p
-            while y_p < h:
-                p.drawLine(QLineF(0, y_p, w, y_p))
-                y_p += step_p
+            fk = "wood" if canon in ("House", "Inn", "Shop", "Barn") else "concrete"
+            p.fillRect(self._r_full, get_floor_brush(fk, low_res=low_res))
 
         if not self.has_player_inside:
+            if (not peering_in) and (not is_nav) and min(w, h) * z >= 12.0:
+                sh_col = QColor(8, 12, 20, 72)
+                p.fillRect(self._r_sh_bot, sh_col)
+                p.fillRect(self._r_sh_right, sh_col)
             if peering_in:
                 p.save()
                 roof_clip = QPainterPath()
                 roof_clip.addRect(self._r_full)
                 p.setClipPath(roof_clip.subtracted(local_vis))
-            p.fillRect(self._r_half1, self._c_light)
-            p.fillRect(self._r_half2, self._c_dark)
-            if min(w, h) * z >= 10.0:
-                p.setPen(self._c_ridge_pen)
-                p.drawLine(self._ridge_line)
+            base_hex = getattr(self, "_c_base_hex", self._c_base.name())
+            # Use crisp illustrated shingle/metal/slate roof pixmaps at street/combat zoom (>= 0.20)
+            # even during nav (already cached QPixmap blit -> preserves full detail with zero stutter!)
+            if cur_z >= 0.20:
+                roof_pm = get_building_roof_pixmap(base_hex, self.kind, w, h, scale_hint=z)
+                was_smooth = bool(p.renderHints() & QPainter.SmoothPixmapTransform)
+                was_aa = bool(p.renderHints() & QPainter.Antialiasing)
+                if was_smooth:
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+                if was_aa and abs(self.angle) < 1e-4:
+                    p.setRenderHint(QPainter.Antialiasing, False)
+                p.drawPixmap(self._r_full, roof_pm, QRectF(0, 0, roof_pm.width(), roof_pm.height()))
+                if was_aa and abs(self.angle) < 1e-4:
+                    p.setRenderHint(QPainter.Antialiasing, True)
+                if was_smooth:
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            else:
+                p.fillRect(self._r_half1, self._c_light)
+                p.fillRect(self._r_half2, self._c_dark)
+                if min(w, h) * z >= 10.0:
+                    p.setPen(self._c_ridge_pen)
+                    p.drawLine(self._ridge_line)
             if peering_in:
                 p.restore()
 
@@ -948,73 +1391,44 @@ class BuildingItem(QGraphicsItem):
         p.setPen(wall_sel if (self.isSelected() and not on_tv) else wall_def)
         p.drawRect(self._r_full)
 
-        # GM-only Starting Zone highlight (high-contrast beacon halo + roof glow + zoom-resilient job pill; never shown to Players)
+        # GM-only Starting Zone highlight (luminous multi-ring beacon glow + vivid roof tint; never shown to Players)
+        # Note: numbered collision-free callout banners are drawn on top in MapView._draw_starting_zone_overlay().
         sz_job = getattr(self, "start_zone_job", "")
         if sz_job and not on_tv:
             sz_col = QColor(getattr(self, "start_zone_color", "") or "#facc15")
-            # 1. Soft outer halo glow so all 12 starting buildings pop out of dense town blocks
-            halo_col = QColor(sz_col)
-            halo_col.setAlpha(110)
-            halo_pen = QPen(halo_col, 10.0)
-            halo_pen.setCosmetic(True)
+            # 1. Wide luminous outer aura + inner halo glow so all 12 starting buildings pop unmistakably
+            aura_col = QColor(sz_col)
+            aura_col.setAlpha(68)
+            aura_pen = QPen(aura_col, 22.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            aura_pen.setCosmetic(True)
             p.setBrush(Qt.NoBrush)
+            p.setPen(aura_pen)
+            p.drawRect(self._r_full)
+
+            halo_col = QColor(sz_col)
+            halo_col.setAlpha(155)
+            halo_pen = QPen(halo_col, 11.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            halo_pen.setCosmetic(True)
             p.setPen(halo_pen)
             p.drawRect(self._r_full)
 
-            # 2. Vivid roof wash + crisp outer colored border + bright gold-white inner accent
+            # 2. Vivid roof wash + crisp outer colored border + bright gold-white dashed inner accent
             tint = QColor(sz_col)
-            tint.setAlpha(110)
+            tint.setAlpha(125)
             p.setPen(Qt.NoPen)
             p.setBrush(tint)
             p.drawRect(self._r_full)
 
-            outer_pen = QPen(sz_col, 4.4)
+            outer_pen = QPen(sz_col, 4.6)
             outer_pen.setCosmetic(True)
             p.setBrush(Qt.NoBrush)
             p.setPen(outer_pen)
             p.drawRect(self._r_full)
 
-            inner_pen = QPen(QColor("#fef08a"), 1.8, Qt.DashLine)
+            inner_pen = QPen(QColor("#fef08a"), 2.0, Qt.DashLine)
             inner_pen.setCosmetic(True)
             p.setPen(inner_pen)
             p.drawRect(self._r_full)
-
-            # 3. Zoom-resilient GM-only beacon/badge visible across ALL town zoom levels (0.015 .. 2.0+)
-            if z >= 0.015:
-                view_parent = widget.parent() if widget is not None else None
-                if not getattr(view_parent, "_is_navigating", False):
-                    p.save()
-                    p.translate(w * 0.5, h * 0.5 if w * z < 34.0 else 0.0)
-                    if abs(self.angle) > 1e-4:
-                        p.rotate(-self.angle)
-                    inv_z = 1.0 / z
-                    p.scale(inv_z, inv_z)
-                    if w * z < 26.0:
-                        # Compact glowing star beacon at wide town-overview zoom
-                        p.setBrush(sz_col)
-                        p.setPen(QPen(QColor("#fef08a"), 1.8))
-                        p.drawEllipse(QPointF(0.0, 0.0), 6.5, 6.5)
-                        p.setPen(QColor("#0f172a"))
-                        bf = QFont()
-                        bf.setBold(True)
-                        bf.setPixelSize(9)
-                        p.setFont(bf)
-                        p.drawText(QRectF(-7.0, -7.0, 14.0, 14.0), Qt.AlignCenter, "★")
-                    else:
-                        tag_font = QFont()
-                        tag_font.setBold(True)
-                        tag_font.setPixelSize(10)
-                        p.setFont(tag_font)
-                        tfm = QFontMetricsF(tag_font)
-                        tag_txt = tfm.elidedText(f"★ {sz_job}", Qt.ElideRight, max(78.0, w * z))
-                        tw = tfm.horizontalAdvance(tag_txt) + 12.0
-                        tbox = QRectF(-tw * 0.5, -18.0 if w * z >= 34.0 else -8.0, tw, 16.0)
-                        p.setBrush(QColor(15, 23, 42, 240))
-                        p.setPen(QPen(sz_col, 1.6))
-                        p.drawRoundedRect(tbox, 4.0, 4.0)
-                        p.setPen(QColor("#fef08a"))
-                        p.drawText(tbox, Qt.AlignCenter, tag_txt)
-                    p.restore()
 
         # Building Status Stamp (Looted / Searched / Barricaded / Safehouse / Cleared — visible to GM & Players)
         st_tag = getattr(self, "status_tag", "")
@@ -1031,9 +1445,7 @@ class BuildingItem(QGraphicsItem):
                 p.setBrush(Qt.NoBrush)
                 p.setPen(accent_pen)
                 p.drawRect(self._r_full)
-            if w * z >= 28.0 and h * z >= 18.0:
-                view_parent = widget.parent() if widget is not None else None
-                if not getattr(view_parent, "_is_navigating", False):
+            if w * z >= 28.0 and h * z >= 18.0 and not is_nav:
                     p.save()
                     p.translate(w * 0.5, h)
                     if abs(self.angle) > 1e-4:
@@ -1059,10 +1471,7 @@ class BuildingItem(QGraphicsItem):
             p.setBrush(_DOOR_NOTCH_BRUSH)
             p.drawRect(self._r_door)
 
-        if self.label and min(w, h) * z > 24.0 and w * z > 36.0:
-            # Skip label rasterization during active fast pan/zoom drags; restores immediately when settled!
-            view_parent = widget.parent() if widget is not None else None
-            if not getattr(view_parent, "_is_navigating", False):
+        if (not Zoom.baking_surround) and self.label and min(w, h) * z > 24.0 and w * z > 36.0:
                 bucket = int(w * z / 6.0)
                 ec = self._elided_cache
                 if ec is None or ec[0] != bucket or ec[1] != self.label:
@@ -1070,16 +1479,14 @@ class BuildingItem(QGraphicsItem):
                     self._elided_cache = (bucket, self.label, elided)
                 else:
                     elided = ec[2]
-                sw = max(w, h) * z
+                lbl_pm = get_label_pixmap(elided, self._c_label_pen.color().name(), lbl_font)
                 p.save()
                 p.translate(w * 0.5, h * 0.5)
                 if abs(self.angle) > 1e-4:
                     p.rotate(-self.angle)
                 inv_z = 1.0 / z
                 p.scale(inv_z, inv_z)
-                p.setFont(lbl_font)
-                p.setPen(self._c_label_pen)
-                p.drawText(QRectF(-sw * 0.5, -sw * 0.5, sw, sw), Qt.AlignCenter, elided)
+                p.drawPixmap(QPointF(-lbl_pm.width() * 0.5, -lbl_pm.height() * 0.5), lbl_pm)
                 p.restore()
 
 
@@ -1089,29 +1496,109 @@ class TerrainItem(QGraphicsPathItem):
         self.pts, self.terrain, self.mode = [QPointF(p) for p in pts], terrain, mode
         self.width_ft = width_ft
         self.floor = "1F"
+        self._tex_cache_key = None
+        self._tex_cache_vals = None
         self.setZValue(-10)
         self.rebuild()
 
+    def boundingRect(self):
+        br = getattr(self, "_brect", None)
+        if br is None:
+            br = super().boundingRect().adjusted(-20.0, -20.0, 20.0, 20.0)
+            self._brect = br
+        return br
+
+    def _sync_terrain_cache_mode(self):
+        if self.cacheMode() != QGraphicsItem.CacheMode.NoCache:
+            self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+
     def rebuild(self):
+        self.prepareGeometryChange()
         path = QPainterPath()
         if self.pts:
             path.moveTo(self.pts[0])
             for p in self.pts[1:]:
                 path.lineTo(p)
         self.setPath(path)
-        color = QColor(TERRAIN[self.terrain])
+        self._tex_cache_key = None
+        self._tex_cache_vals = None
+        color = QColor(TERRAIN.get(self.terrain, "#9cc77a"))
         if self.mode == "rect":
             self.setPen(QPen(Qt.NoPen))
             self.setBrush(QBrush(color))
         else:
             self.setPen(QPen(color, self.width_ft * UNITS_PER_FT, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             self.setBrush(Qt.NoBrush)
+        self._brect = super().boundingRect().adjusted(-20.0, -20.0, 20.0, 20.0)
+        self._sync_terrain_cache_mode()
+
+    def paint(self, p, option, widget=None):
+        on_tv = is_player_paint(widget)
+        cur_z = Zoom.tv if on_tv else Zoom.dm
+        is_nav = Zoom.tv_nav if on_tv else Zoom.dm_nav
+        # Macro zoom or active motion-proxy fast-path: solid flat fill/stroke; preserve illustrated terrain when settled!
+        if cur_z < 0.045 or is_nav:
+            super().paint(p, option, widget)
+            return
+
+        low_res = is_nav or (cur_z < 0.14)
+        ckey = (self.terrain, self.mode, self.width_ft, low_res)
+        if self._tex_cache_key != ckey or self._tex_cache_vals is None:
+            tex_brush = get_terrain_brush(self.terrain, low_res=low_res)
+            e_hex, e_alp, e_ext = TERRAIN_EDGE_COLORS.get(self.terrain, ("#334155", 140, 14.0))
+            e_col = QColor(e_hex)
+            e_col.setAlpha(e_alp)
+            rim_spec = TERRAIN_INNER_RIM.get(self.terrain)
+            r_col = None
+            if rim_spec is not None:
+                r_col = QColor(rim_spec[0])
+                r_col.setAlpha(rim_spec[1])
+            if self.mode == "rect":
+                border_pen = QPen(e_col, max(4.0, e_ext * 0.45), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                rim_pen = QPen(r_col, 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin) if r_col is not None else None
+                self._tex_cache_vals = (tex_brush, border_pen, rim_pen)
+            else:
+                w = self.width_ft * UNITS_PER_FT
+                edge_pen = QPen(e_col, w + e_ext, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                rim_pen = QPen(r_col, w + 4.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin) if r_col is not None else None
+                fill_pen = QPen(tex_brush, w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                self._tex_cache_vals = (edge_pen, rim_pen, fill_pen)
+            self._tex_cache_key = ckey
+
+        path = self.path()
+        if self.mode == "rect":
+            tex_brush, border_pen, rim_pen = self._tex_cache_vals
+            was_aa = bool(p.renderHints() & QPainter.Antialiasing)
+            if was_aa:
+                p.setRenderHint(QPainter.Antialiasing, False)
+            p.setPen(border_pen)
+            p.setBrush(tex_brush)
+            p.drawPath(path)
+            if rim_pen is not None:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(rim_pen)
+                p.drawPath(path)
+            if was_aa:
+                p.setRenderHint(QPainter.Antialiasing, True)
+        else:
+            edge_pen, rim_pen, fill_pen = self._tex_cache_vals
+            p.setBrush(Qt.NoBrush)
+            p.setPen(edge_pen)
+            p.drawPath(path)
+            if rim_pen is not None:
+                p.setPen(rim_pen)
+                p.drawPath(path)
+            p.setPen(fill_pen)
+            p.drawPath(path)
 
     def add_point(self, p):
+        self.prepareGeometryChange()
         self.pts.append(QPointF(p))
         path = self.path()
         path.lineTo(p)
         self.setPath(path)
+        self._brect = super().boundingRect().adjusted(-20.0, -20.0, 20.0, 20.0)
+        self._sync_terrain_cache_mode()
 
     def to_dict(self):
         d = {"type": "terrain", "terrain": self.terrain, "mode": self.mode, "width_ft": self.width_ft,
@@ -1150,9 +1637,9 @@ class PropItem(QGraphicsItem):
         return d
 
     def paint(self, p, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
+        on_tv = is_player_paint(widget)
         cur_z = Zoom.tv if on_tv else Zoom.dm
-        # Fast LOD cull before worldTransform/fog checks: props are sub-pixel below zoom 0.032
+        # Fast LOD cull before worldTransform/fog checks: props are sub-pixel below 0.032 (keep cars/trees visible while zooming!)
         if cur_z < 0.032:
             return
         if on_tv and hidden_in_fog(self):
@@ -1203,7 +1690,7 @@ class RevealItem(TerrainItem):
         return d
 
     def paint(self, p, option, widget=None):
-        if widget is not None and widget.property("player_view"):
+        if is_player_paint(widget):
             return
         pen = QPen(QColor("#22d3ee"), 1.5, Qt.DashLine)
         pen.setCosmetic(True)
@@ -1248,7 +1735,7 @@ class PlayerFrame(QGraphicsRectItem):
         return super().itemChange(change, value)
 
     def paint(self, p, option, widget=None):
-        if widget is not None and widget.property("player_view"):
+        if is_player_paint(widget):
             return
         r = self.rect()
         pen = QPen(QColor("#22d3ee"), 2.5, Qt.DashLine)
@@ -1305,7 +1792,13 @@ def item_from_dict(d):
     elif t == "underlay":
         it = UnderlayItem(d["path"], d["w"], d["h"], d.get("opacity", 1.0))
     else:
-        it = StrokeItem([QPointF(x, y) for x, y in d["pts"]], d["color"], d["width"], d.get("fill", False))
+        it = StrokeItem(
+            [QPointF(x, y) for x, y in d["pts"]],
+            d["color"],
+            d["width"],
+            d.get("fill", False),
+            pressures=d.get("pressures"),
+        )
     if hasattr(it, "floor"):
         it.floor = d.get("floor", "1F") or "1F"
     it.setPos(d["x"], d["y"])

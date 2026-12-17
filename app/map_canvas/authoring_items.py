@@ -4,7 +4,7 @@ from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPolygonF,
 )
 from PySide6.QtWidgets import QGraphicsItem
-from core.config import CELL, HAZARD_PRESETS, PIN_CATEGORIES, Zoom
+from core.config import CELL, HAZARD_PRESETS, PIN_CATEGORIES, Zoom, is_player_paint
 from core.math_utils import Snap, snap_point_to_grid
 
 
@@ -118,7 +118,7 @@ class HazardItem(QGraphicsItem):
         return d
 
     def paint(self, p: QPainter, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
+        on_tv = is_player_paint(widget)
         if on_tv and self.kind != "noise" and _hidden_in_fog(self):
             return
         p.setRenderHint(QPainter.Antialiasing)
@@ -194,10 +194,10 @@ class HazardItem(QGraphicsItem):
             p.setPen(QPen(QColor("#111827"), 1.5))
             p.drawEllipse(QPointF(0, 0), 8.0, 8.0)
 
-        # Crisp zoom-invariant label pill
+        # Crisp zoom-invariant label pill (skip in low-res surround buffer to avoid 3x upscaled text)
         wt = p.worldTransform()
         z = math.hypot(wt.m11(), wt.m12())
-        if z >= 0.08:
+        if z >= 0.08 and not Zoom.baking_surround:
             inv_z = 1.0 / max(z, 1e-6)
             p.save()
             p.scale(inv_z, inv_z)
@@ -297,14 +297,31 @@ class PinItem(QGraphicsItem):
         return d
 
     def paint(self, p: QPainter, option, widget=None):
-        on_tv = widget is not None and widget.property("player_view")
+        on_tv = is_player_paint(widget)
         if on_tv and not self.visible_to_players:
+            return
+        if Zoom.baking_surround:
             return
         # Tuck clustered 'Start:' pins away at macro state/county zoom (world map shows the Starting Town beacon instead)
         cur_z = Zoom.tv if on_tv else Zoom.dm
-        if cur_z < 0.015 and str(self.title).startswith("Start:"):
+        is_start_pin = str(self.title).startswith("Start:")
+        if cur_z < 0.015 and is_start_pin:
             return
         p.setRenderHint(QPainter.Antialiasing)
+
+        # For GM-only 'Start:' pins on highlighted Starting Town buildings, draw a sleek compact clickable marker
+        # so the collision-free numbered Starting Location banners in MapView own the text without double labels!
+        if is_start_pin and not on_tv and not self.visible_to_players:
+            p.setPen(QPen(QColor("#ffffff") if self.isSelected() else QColor("#0f172a"), 1.8))
+            p.setBrush(self.color)
+            p.drawEllipse(QPointF(0, 0), 7.5, 7.5)
+            p.setPen(QColor("#0f172a"))
+            f_i = QFont()
+            f_i.setBold(True)
+            f_i.setPixelSize(9)
+            p.setFont(f_i)
+            p.drawText(QRectF(-7.5, -7.5, 15.0, 15.0), Qt.AlignCenter, "i")
+            return
 
         # Teardrop pin anchored at (0, 0)
         pin_path = QPainterPath()

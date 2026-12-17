@@ -5,6 +5,7 @@ to WebSockets, UPnP, relay servers, or remote client protocol logic.
 """
 import html as _html
 import json
+import math
 import os
 import re
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
@@ -69,13 +70,13 @@ class MultiClientBridge(QObject):
         self._sync_timer.setInterval(125)
         self._sync_timer.timeout.connect(self.push_state_if_changed)
 
-        # Ultra-lightweight ~30 Hz real-time camera stream (75-byte packet on GM pan/zoom!)
+        # Ultra-lightweight ~42 Hz real-time camera stream (75-byte packet on GM pan/zoom!)
         self._last_cam_sent = None
         self._pending_cam_flush = False
         self._pending_cam_force_follow = False
         self._cam_timer = QTimer(self)
         self._cam_timer.setSingleShot(True)
-        self._cam_timer.setInterval(33)
+        self._cam_timer.setInterval(24)
         self._cam_timer.timeout.connect(self._flush_camera_realtime)
 
     def _emit_action_threadsafe(self, client_id: str, action: str, payload: dict):
@@ -247,9 +248,12 @@ class MultiClientBridge(QObject):
     def push_state_if_changed(self, force: bool = False):
         if not self.server.is_running:
             return
-        # Zero main-thread CPU cost while hosting with no remote clients connected!
+        # Zero main-thread CPU cost while hosting with no remote clients connected,
+        # and defer heavy full-state JSON pushes while GM is mid-zoom/pan (push_camera_realtime handles live camera!)
         if not force:
             if not self.server.list_clients():
+                return
+            if getattr(getattr(self.main, "view", None), "_is_navigating", False):
                 return
             try:
                 fp = compute_state_fingerprint(self.main)
@@ -303,6 +307,8 @@ class MultiClientBridge(QObject):
                 x, y = float(payload.get("x", 0.0)), float(payload.get("y", 0.0))
             except (TypeError, ValueError):
                 return
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return
             self.main.trigger_ping(QPointF(x, y), color="#38bdf8", label=sess.name)
             self.server.broadcast_event({"type": "ping", "x": x, "y": y, "color": "#38bdf8", "label": sess.name})
             return
@@ -355,7 +361,9 @@ class MultiClientBridge(QObject):
             for pt in raw_pts[:160]:
                 if isinstance(pt, (list, tuple)) and len(pt) >= 2:
                     try:
-                        pts.append(QPointF(float(pt[0]), float(pt[1])))
+                        px, py = float(pt[0]), float(pt[1])
+                        if math.isfinite(px) and math.isfinite(py):
+                            pts.append(QPointF(px, py))
                     except (TypeError, ValueError):
                         pass
             if len(pts) < 2:
@@ -376,11 +384,16 @@ class MultiClientBridge(QObject):
                 nx, ny = float(payload.get("x", 0.0)), float(payload.get("y", 0.0))
             except (TypeError, ValueError):
                 return
+            if not (math.isfinite(nx) and math.isfinite(ny)):
+                return
             target = None
-            for it in self.main.scene.items():
-                if isinstance(it, TokenItem) and str(id(it)) == tok_id:
-                    target = it
-                    break
+            for it in list(TokenItem._instances):
+                try:
+                    if it.scene() is self.main.scene and str(id(it)) == tok_id:
+                        target = it
+                        break
+                except RuntimeError:
+                    TokenItem._instances.discard(it)
             if target is None:
                 return
             old_pos = target.pos()

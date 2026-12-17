@@ -242,9 +242,14 @@ class PartySurvivalDashboard(QWidget):
         return len(changed)
 
     def tick_survival_hour(self):
-        if hasattr(self.main, "campaign_clock") and hasattr(self.main.campaign_clock, "advance"):
+        if hasattr(self.main, "step_campaign_clock"):
             try:
-                self.main.campaign_clock.advance(1)
+                self.main.step_campaign_clock(1)
+            except Exception:
+                pass
+        elif hasattr(self.main, "campaign_clock") and hasattr(self.main.campaign_clock, "advance_blocks"):
+            try:
+                self.main.campaign_clock.advance_blocks(1)
             except Exception:
                 pass
         day, tr, lbl, is_night = self.main.campaign_clock.current_info()

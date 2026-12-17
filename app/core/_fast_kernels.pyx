@@ -5,9 +5,9 @@ Every caller imports from `core._fast_kernels` inside a `try/except ImportError`
 always runs seamlessly in pure Python if the extension has not been compiled on a given platform.
 """
 
-from libc.math cimport floor, sqrt, fabs, sin, cos, hypot, pow as c_pow
+from libc.math cimport floor, sqrt, fabs, sin, cos, exp, atan2, hypot, pow as c_pow
 from libc.stdlib cimport malloc, free
-from libc.stdint cimport uint64_t, uint32_t, int64_t
+from libc.stdint cimport uint64_t, uint32_t, int64_t, uint8_t
 
 
 # =============================================================================
@@ -635,3 +635,545 @@ cpdef tuple eval_grading_blends(
         road_w_max,
         (road_h_sum / road_w_sum) if road_w_sum > 1e-6 else 0.0,
     )
+
+
+# =============================================================================
+# 4. WORLD MIPMAP TILE RENDERER (world_assets.py) — pure C, nogil!
+# =============================================================================
+
+cdef inline double _world_elev_c(
+    double x, double y, int64_t seed,
+    double cx, double cy, double inv_hw, double inv_hh,
+    double freq, int mode_id, double meander_phase, double cos_p, double sin_p,
+) noexcept nogil:
+    cdef double n = fbm_2d(x * freq, y * freq, seed, 3) * 2.0 - 1.0
+    cdef double nx = (x - cx) * inv_hw
+    cdef double ny = (y - cy) * inv_hh
+    cdef double t, coast, cascade, meander, valley, flanks, basin, lake_carve, ridge, sea_slope, islands
+    if mode_id == 0:  # coastal_ridge
+        t = -nx - 0.65
+        coast = (-0.45 * t * (1.0 / 0.35)) if t > 0.0 else 0.0
+        t = (nx + 0.12) * (1.0 / 0.24)
+        cascade = 0.55 * exp(-(t * t))
+        return n * 0.72 + coast + cascade - 0.06
+    elif mode_id == 1:  # inland_river_valley
+        meander = 0.28 * sin(ny * 2.4 + meander_phase)
+        t = (nx - meander) * (1.0 / 0.32)
+        valley = -0.34 * exp(-(t * t))
+        t = fabs(nx - meander)
+        if t > 0.0:
+            t = c_pow(t, 1.3)
+        if t > 1.0:
+            t = 1.0
+        flanks = 0.36 * t
+        return n * 0.58 + valley + flanks + 0.06
+    elif mode_id == 2:  # highland_lakes
+        basin = fbm_2d(x * freq * 1.45, y * freq * 1.45, seed + 313, 2)
+        t = 0.34 - basin
+        lake_carve = (-0.95 * t * (1.0 / 0.34)) if t > 0.0 else 0.0
+        t = (ny + 0.15 * sin(nx * 2.0)) * (1.0 / 0.45)
+        ridge = 0.34 * exp(-(t * t))
+        return n * 0.62 + ridge + lake_carve + 0.14
+    else:  # coast_islands
+        t = (nx * cos_p + ny * sin_p) - 0.12
+        sea_slope = (-0.42 * t) if t > 0.0 else 0.0
+        islands = 0.46 * (fbm_2d(x * freq * 2.1, y * freq * 2.1, seed + 701, 2) - 0.45)
+        return n * 0.64 + sea_slope + islands - 0.08
+
+
+cdef inline double _world_moist_c(
+    double x, double y, int64_t seed,
+    double cx, double inv_hw, double freq_m, int mode_id,
+) noexcept nogil:
+    cdef double m = fbm_2d(x * freq_m, y * freq_m, seed + 509, 3)
+    cdef double nx = (x - cx) * inv_hw
+    cdef double bias, t
+    if mode_id == 0:
+        bias = -0.22 * nx
+    elif mode_id == 1:
+        t = nx * (1.0 / 0.45)
+        bias = 0.14 * exp(-(t * t))
+    elif mode_id == 2:
+        bias = 0.08
+    else:
+        bias = 0.12
+    m += bias
+    if m < 0.0:
+        return 0.0
+    if m > 1.0:
+        return 1.0
+    return m
+
+
+cdef inline uint32_t _tile_hash_u32(int64_t a, int64_t b, int64_t seed) noexcept nogil:
+    cdef uint32_t n = (
+        <uint32_t>(<uint64_t>a * 374761393ULL)
+        + <uint32_t>(<uint64_t>b * 668265263ULL)
+        + <uint32_t>(<uint64_t>seed * 1442695041ULL)
+    )
+    n = (n ^ (n >> 13)) * 1274126177U
+    return n ^ (n >> 16)
+
+
+cdef inline uint8_t _clamp_u8(double v) noexcept nogil:
+    if v <= 0.0:
+        return 0
+    if v >= 255.0:
+        return 255
+    return <uint8_t>(v + 0.5)
+
+
+def render_world_tile_bgra(
+    int tile_px,
+    double left_ft,
+    double top_ft,
+    double step_ft,
+    int64_t seed,
+    double x0,
+    double y0,
+    double W,
+    double H,
+    int mode_id,
+    double meander_phase,
+    double cos_p,
+    double sin_p,
+    bint bake_dots=True,
+):
+    """Render a seamless BGRA (QImage.Format_RGB32) world terrain mipmap tile in pure C nogil.
+
+    Computes exact WorldGen elevation + moisture + biome shading + finite-difference hillshading
+    + shoreline rims + optional baked forest/scrub/rock micro-canopy dots in a single C pass.
+    """
+    if tile_px <= 0:
+        return b""
+
+    cdef bytearray out_ba = bytearray(tile_px * tile_px * 4)
+    cdef unsigned char[:] out = out_ba
+
+    cdef double cx = x0 + W * 0.5
+    cdef double cy = y0 + H * 0.5
+    cdef double inv_hw = 2.0 / (W if W > 1.0 else 1.0)
+    cdef double inv_hh = 2.0 / (H if H > 1.0 else 1.0)
+    cdef double scale_w = W if W > 12000.0 else 12000.0
+    cdef double freq_e = 3.2 / scale_w
+    cdef double freq_m = 3.6 / scale_w
+    cdef double water_thr = -0.42
+    cdef double fx, fy, e, m, grain, shade, r, g, b, t, u
+    cdef double dx_e, dy_e, slope_scale
+    cdef int stride = tile_px + 1
+    cdef int px, py, off, ox, oy, sx, sy, rad
+    cdef int gx, gy, ci, cj, c_step
+    cdef double cell_ft, wx, wy, roll, r1, r2, dot_odd
+    cdef double dr, dg, db, da, inv_a
+    cdef uint32_t h_u32
+    cdef int64_t tx_i, ty_i
+
+    cdef double *e_grid = <double *>malloc(stride * stride * sizeof(double))
+    if e_grid == NULL:
+        raise MemoryError("Failed to allocate elevation tile scratch buffer")
+
+    try:
+        with nogil:
+            # Pass 1: Sample (tile_px + 1) x (tile_px + 1) elevation grid for exact seamless hillshading
+            for py in range(stride):
+                fy = top_ft + (<double>py + 0.5) * step_ft
+                for px in range(stride):
+                    fx = left_ft + (<double>px + 0.5) * step_ft
+                    e_grid[py * stride + px] = _world_elev_c(
+                        fx, fy, seed, cx, cy, inv_hw, inv_hh,
+                        freq_e, mode_id, meander_phase, cos_p, sin_p,
+                    )
+
+            # Adaptive slope normalization so hillshading reads crisply at every zoom level
+            slope_scale = 26.0 / (step_ft * freq_e * 25.0 + 1.0)
+            if slope_scale > 18.0:
+                slope_scale = 18.0
+            elif slope_scale < 2.5:
+                slope_scale = 2.5
+
+            # Pass 2: Shade every pixel (BGRA Format_RGB32) using biome + elevation + hillshade
+            off = 0
+            for py in range(tile_px):
+                fy = top_ft + (<double>py + 0.5) * step_ft
+                ty_i = <int64_t>floor(fy / (step_ft if step_ft > 1e-6 else 1.0))
+                for px in range(tile_px):
+                    fx = left_ft + (<double>px + 0.5) * step_ft
+                    tx_i = <int64_t>floor(fx / (step_ft if step_ft > 1e-6 else 1.0))
+                    e = e_grid[py * stride + px]
+                    h_u32 = _tile_hash_u32(tx_i, ty_i, seed)
+                    grain = (<double>h_u32 * (1.0 / 4294967296.0) - 0.5) * 0.085
+
+                    if e + grain * 0.25 < water_thr:
+                        # Deep ocean -> cerulean shallows -> bright coastal surf band
+                        t = (water_thr - e) * 1.45
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                        if t < 0.06:
+                            # Soft shallow turquoise edge
+                            u = t * (1.0 / 0.06)
+                            r = 120.0 - u * 44.0
+                            g = 172.0 - u * 36.0
+                            b = 198.0 - u * 16.0
+                        else:
+                            r = 66.0 - t * 38.0
+                            g = 126.0 - t * 62.0
+                            b = 176.0 - t * 72.0
+                        r += grain * 36.0
+                        g += grain * 42.0
+                        b += grain * 48.0
+                    else:
+                        m = _world_moist_c(fx, fy, seed, cx, inv_hw, freq_m, mode_id)
+                        dx_e = e_grid[py * stride + (px + 1)] - e
+                        dy_e = e_grid[(py + 1) * stride + px] - e
+                        shade = 1.0 - (dx_e + dy_e) * slope_scale
+                        if shade < 0.74:
+                            shade = 0.74
+                        elif shade > 1.24:
+                            shade = 1.24
+
+                        if e < water_thr + 0.032:
+                            # Warm sandy/earthy coastal beach bank
+                            r, g, b = 178.0, 162.0, 118.0
+                        elif e < -0.24 and m > 0.54:
+                            # Marshland
+                            r, g, b = 64.0, 96.0, 68.0
+                        elif e > 0.62:
+                            # Alpine rock & snow-dusted ridges
+                            t = (e - 0.62) * 2.2
+                            if t > 1.0:
+                                t = 1.0
+                            r = 114.0 + t * 88.0
+                            g = 118.0 + t * 92.0
+                            b = 124.0 + t * 96.0
+                        elif e > 0.32 and m < 0.45:
+                            # Dry upland scrub / plateau
+                            r, g, b = 148.0, 138.0, 96.0
+                        elif m > 0.48 or (e > 0.02 and e < 0.56 and m > 0.36):
+                            # Lush temperate forest
+                            t = (m - 0.36) * 1.4
+                            if t < 0.0:
+                                t = 0.0
+                            elif t > 1.0:
+                                t = 1.0
+                            r = 56.0 - t * 12.0
+                            g = 96.0 - t * 14.0
+                            b = 54.0 - t * 6.0
+                        else:
+                            # Rolling grassland / meadow
+                            t = (e - water_thr) * 0.9
+                            if t < 0.0:
+                                t = 0.0
+                            elif t > 1.0:
+                                t = 1.0
+                            r = 98.0 + t * 28.0
+                            g = 132.0 + t * 14.0
+                            b = 74.0 + t * 12.0
+
+                        r = r * shade + grain * 54.0
+                        g = g * shade + grain * 58.0
+                        b = b * shade + grain * 44.0
+
+                    out[off] = _clamp_u8(b)
+                    out[off + 1] = _clamp_u8(g)
+                    out[off + 2] = _clamp_u8(r)
+                    out[off + 3] = 255
+                    off += 4
+
+            # Pass 3: Bake crisp biome foliage/rock canopy stipple directly into the tile (zero Qt drawEllipse calls!)
+            if bake_dots and step_ft <= 260.0 and step_ft >= 0.4:
+                c_step = 7  # one deterministic feature cell per ~7x7 tile pixels
+                cell_ft = step_ft * (<double>c_step)
+                ci = <int>floor(left_ft / cell_ft) - 1
+                cj = <int>floor(top_ft / cell_ft) - 1
+                for gy in range(cj, cj + (tile_px // c_step) + 3):
+                    for gx in range(ci, ci + (tile_px // c_step) + 3):
+                        h_u32 = _tile_hash_u32(gx * 7 + 1, gy * 13 + 5, seed + 77)
+                        roll = <double>h_u32 * (1.0 / 4294967296.0)
+                        if roll > 0.62:
+                            continue
+                        r1 = <double>_tile_hash_u32(gx, gy, seed + 31) * (1.0 / 4294967296.0)
+                        r2 = <double>_tile_hash_u32(gy, gx, seed + 57) * (1.0 / 4294967296.0)
+                        wx = (<double>gx + r1) * cell_ft
+                        wy = (<double>gy + r2) * cell_ft
+                        px = <int>floor((wx - left_ft) / step_ft)
+                        py = <int>floor((wy - top_ft) / step_ft)
+                        if px < 1 or px >= tile_px - 1 or py < 1 or py >= tile_px - 1:
+                            continue
+                        e = e_grid[py * stride + px]
+                        if e < water_thr + 0.03:
+                            continue
+                        m = _world_moist_c(wx, wy, seed, cx, inv_hw, freq_m, mode_id)
+                        if e > 0.62:
+                            # Alpine rock cluster
+                            dot_odd = 0.28
+                            dr, dg, db, da, rad = 148.0, 152.0, 160.0, 0.55, 1
+                        elif e > 0.32 and m < 0.45:
+                            # Scrub bush tuft
+                            dot_odd = 0.26
+                            dr, dg, db, da, rad = 112.0, 118.0, 66.0, 0.52, 1
+                        elif m > 0.48 or (e > 0.02 and e < 0.56 and m > 0.36):
+                            # Forest tree canopy crown (rich dark green + sunlit top-left dot!)
+                            dot_odd = 0.60
+                            dr, dg, db, da, rad = 28.0, 74.0, 36.0, 0.68, 2
+                        else:
+                            # Meadow shrub / grass tuft
+                            dot_odd = 0.14
+                            dr, dg, db, da, rad = 74.0, 118.0, 54.0, 0.48, 1
+
+                        if roll > dot_odd:
+                            continue
+                        inv_a = 1.0 - da
+                        for oy in range(-rad, rad + 1):
+                            sy = py + oy
+                            if sy < 0 or sy >= tile_px:
+                                continue
+                            for ox in range(-rad, rad + 1):
+                                if ox * ox + oy * oy > rad * rad + 1:
+                                    continue
+                                sx = px + ox
+                                if sx < 0 or sx >= tile_px:
+                                    continue
+                                off = (sy * tile_px + sx) * 4
+                                out[off] = _clamp_u8(out[off] * inv_a + db * da)
+                                out[off + 1] = _clamp_u8(out[off + 1] * inv_a + dg * da)
+                                out[off + 2] = _clamp_u8(out[off + 2] * inv_a + dr * da)
+                        # Sunlit canopy highlight dot on forest crowns
+                        if rad >= 2 and px - 1 >= 0 and py - 1 >= 0:
+                            off = ((py - 1) * tile_px + (px - 1)) * 4
+                            out[off] = _clamp_u8(out[off] * 0.55 + 62.0 * 0.45)
+                            out[off + 1] = _clamp_u8(out[off + 1] * 0.55 + 132.0 * 0.45)
+                            out[off + 2] = _clamp_u8(out[off + 2] * 0.55 + 68.0 * 0.45)
+    finally:
+        free(e_grid)
+
+    return bytes(out_ba)
+
+
+# =============================================================================
+# 5. WORLDGEN SNAP & CURVE BUILDING PACKER (worldgen2.py) — C speed!
+# =============================================================================
+
+def snap_to_nearest_road_fast(double x, double y, double max_snap, list road_entries):
+    """Find closest point on any road segment in `road_entries` within `max_snap`.
+
+    Each entry is `(rx0, ry0, rx1, ry1, pts)` where `(rx0, ry0, rx1, ry1)` is the
+    road's precomputed AABB and `pts` is a list of `(px, py)` vertices.
+    """
+    cdef double best_x = x
+    cdef double best_y = y
+    cdef double best_d = max_snap
+    cdef double best_d2 = max_snap * max_snap
+    cdef Py_ssize_t i, n_roads = len(road_entries), j, n_pts
+    cdef double rx0, ry0, rx1, ry1, x1, y1, x2, y2, dx, dy, l2, t, px, py, ex, ey, d2
+    cdef tuple entry
+    cdef list pts
+    cdef tuple p_prev, p_cur
+
+    for i in range(n_roads):
+        entry = <tuple>road_entries[i]
+        rx0 = <double>entry[0]
+        if x < rx0 - best_d:
+            continue
+        rx1 = <double>entry[2]
+        if x > rx1 + best_d:
+            continue
+        ry0 = <double>entry[1]
+        if y < ry0 - best_d:
+            continue
+        ry1 = <double>entry[3]
+        if y > ry1 + best_d:
+            continue
+
+        pts = <list>entry[4]
+        n_pts = len(pts)
+        if n_pts < 2:
+            continue
+        p_prev = <tuple>pts[0]
+        x1 = <double>p_prev[0]
+        y1 = <double>p_prev[1]
+        for j in range(1, n_pts):
+            p_cur = <tuple>pts[j]
+            x2 = <double>p_cur[0]
+            y2 = <double>p_cur[1]
+            dx = x2 - x1
+            dy = y2 - y1
+            l2 = dx * dx + dy * dy
+            if l2 > 1e-9:
+                t = ((x - x1) * dx + (y - y1) * dy) / l2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                px = x1 + t * dx
+                py = y1 + t * dy
+                ex = x - px
+                ey = y - py
+                d2 = ex * ex + ey * ey
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_d = sqrt(d2)
+                    best_x = px
+                    best_y = py
+            x1 = x2
+            y1 = y2
+
+    return (best_x, best_y)
+
+
+cdef inline void _sample_curve_c(
+    double *ex, double *ey, double *cum, int n_pts, double total_len,
+    double dist_s, double *out_x, double *out_y,
+) noexcept nogil:
+    cdef int lo = 0, hi = n_pts - 2, mid
+    cdef double span, t
+    if dist_s <= 0.0:
+        out_x[0] = ex[0]
+        out_y[0] = ey[0]
+        return
+    if dist_s >= total_len:
+        out_x[0] = ex[n_pts - 1]
+        out_y[0] = ey[n_pts - 1]
+        return
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if cum[mid + 1] < dist_s:
+            lo = mid + 1
+        else:
+            hi = mid
+    span = cum[lo + 1] - cum[lo]
+    t = (dist_s - cum[lo]) / span if span > 1e-6 else 0.0
+    out_x[0] = ex[lo] + (ex[lo + 1] - ex[lo]) * t
+    out_y[0] = ey[lo] + (ey[lo + 1] - ey[lo]) * t
+
+
+def pack_curve_buildings_fast(
+    list edge_pts,
+    double road_w,
+    double setback,
+    double gap,
+    double inward_x,
+    double inward_y,
+    list candidates,
+    list road_seg_boxes,
+    list placed_polys,
+    int64_t seed,
+    double x0,
+    double y0,
+    double W,
+    double H,
+    int mode_id,
+    double meander_phase,
+    double cos_p,
+    double sin_p,
+):
+    """Pack rotated buildings along a curved street polyline in pure C (curve sampling + water + SAT clearance).
+
+    `candidates` is a list of `(skip_flag, bw, bh)` tuples pre-rolled in Python.
+    Returns list of `(cand_idx, bcx, bcy, bw, bh, angle_deg, corners)` and mutates `placed_polys` in-place.
+    """
+    cdef int n_pts = len(edge_pts)
+    if n_pts < 2 or not candidates:
+        return []
+
+    cdef double *ex = <double *>malloc(n_pts * sizeof(double))
+    cdef double *ey = <double *>malloc(n_pts * sizeof(double))
+    cdef double *cum = <double *>malloc(n_pts * sizeof(double))
+    if ex == NULL or ey == NULL or cum == NULL:
+        if ex != NULL: free(ex)
+        if ey != NULL: free(ey)
+        if cum != NULL: free(cum)
+        raise MemoryError("Failed to allocate curve buffers")
+
+    cdef list results = []
+    cdef int i, n_cands = len(candidates), ci = 0, k
+    cdef double total_len = 0.0, cur = 12.0
+    cdef double bw, bh, along, px, py, ax, ay, bx, by, tdx, tdy, tlen, ux, uy, nx, ny
+    cdef double off, bcx, bcy, br, angle_deg, rad, ca, sa, hw, hh
+    cdef double cx_w = x0 + W * 0.5, cy_w = y0 + H * 0.5
+    cdef double inv_hw = 2.0 / (W if W > 1.0 else 1.0)
+    cdef double inv_hh = 2.0 / (H if H > 1.0 else 1.0)
+    cdef double freq_e = 3.2 / (W if W > 12000.0 else 12000.0)
+    cdef tuple pt_t, cand
+    cdef bint skip_flag
+    cdef list corners
+
+    try:
+        for i in range(n_pts):
+            pt_t = <tuple>edge_pts[i]
+            ex[i] = <double>pt_t[0]
+            ey[i] = <double>pt_t[1]
+            if i == 0:
+                cum[0] = 0.0
+            else:
+                total_len += hypot(ex[i] - ex[i - 1], ey[i] - ey[i - 1])
+                cum[i] = total_len
+
+        if total_len < 42.0:
+            return results
+
+        while cur < total_len - 18.0 and ci < n_cands:
+            cand = <tuple>candidates[ci]
+            ci += 1
+            skip_flag = <bint>cand[0]
+            if skip_flag:
+                cur += 24.0
+                continue
+            bw = <double>cand[1]
+            bh = <double>cand[2]
+            if cur + bw > total_len - 8.0:
+                break
+            along = cur + bw * 0.5
+            _sample_curve_c(ex, ey, cum, n_pts, total_len, along, &px, &py)
+            _sample_curve_c(ex, ey, cum, n_pts, total_len, (along - bw * 0.42) if along > bw * 0.42 else 0.0, &ax, &ay)
+            _sample_curve_c(ex, ey, cum, n_pts, total_len, (along + bw * 0.42) if along + bw * 0.42 < total_len else total_len, &bx, &by)
+            tdx = bx - ax
+            tdy = by - ay
+            tlen = hypot(tdx, tdy)
+            if tlen < 1e-4:
+                cur += 16.0
+                continue
+            ux = tdx / tlen
+            uy = tdy / tlen
+            nx = -uy
+            ny = ux
+            if (inward_x - px) * nx + (inward_y - py) * ny < 0.0:
+                nx = -nx
+                ny = -ny
+            angle_deg = floor(atan2(uy, ux) * 572.9577951308232 + 0.5) * 0.1
+
+            off = road_w * 0.5 + setback + bh * 0.5
+            bcx = px + nx * off
+            bcy = py + ny * off
+
+            # Fast inline C elevation water check
+            if _world_elev_c(bcx, bcy, seed, cx_w, cy_w, inv_hw, inv_hh, freq_e, mode_id, meander_phase, cos_p, sin_p) < -0.42:
+                cur += bw + gap
+                continue
+
+            rad = angle_deg * 0.017453292519943295
+            ca = cos(rad)
+            sa = sin(rad)
+            hw = bw * 0.5
+            hh = bh * 0.5
+            corners = [
+                (bcx + (-hw) * ca - (-hh) * sa, bcy + (-hw) * sa + (-hh) * ca),
+                (bcx + (hw) * ca - (-hh) * sa,  bcy + (hw) * sa + (-hh) * ca),
+                (bcx + (hw) * ca - (hh) * sa,   bcy + (hw) * sa + (hh) * ca),
+                (bcx + (-hw) * ca - (hh) * sa,  bcy + (-hw) * sa + (hh) * ca),
+            ]
+            br = 0.5 * hypot(bw, bh)
+            if not check_building_clear(bcx, bcy, br, corners, road_seg_boxes, placed_polys, 3.0):
+                cur += 14.0
+                continue
+
+            placed_polys.append((bcx, bcy, br, corners))
+            results.append((ci - 1, bcx, bcy, bw, bh, angle_deg))
+            cur += bw + gap
+    finally:
+        free(ex)
+        free(ey)
+        free(cum)
+
+    return results

@@ -49,6 +49,7 @@ class Vision:
     # Generation counter & per-vision-frame item-cull cache for O(1) Player Screen paint checks
     version = 0
     _fog_hide_cache = {}
+    _last_vision_sig = None
 
     @classmethod
     def bump_version(cls):
@@ -125,6 +126,7 @@ def reset_explored(polys=()):
     Vision.last_range = {}
     Vision.last_light_state = {}
     Vision.seen_owners = set()
+    Vision._last_vision_sig = None
     for flat in polys:
         pts = [(flat[i], flat[i + 1]) for i in range(0, len(flat) - 1, 2)]
         _append_explored_poly(pts)

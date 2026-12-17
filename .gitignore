@@ -44,6 +44,10 @@ app/core/assets/
 categories.json
 core/categories.json
 app/core/categories.json
+theme.json
+app/theme.json
+tablet.json
+app/tablet.json
 
 # OS & editor clutter
 .DS_Store

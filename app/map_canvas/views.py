@@ -1,7 +1,7 @@
 import math
-from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QLineF, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QTransform
-from PySide6.QtWidgets import QFrame, QGraphicsView, QInputDialog, QMainWindow, QMenu
+from PySide6.QtCore import Qt, QEvent, QPoint, QPointF, QRectF, QLineF, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPointingDevice, QRegion, QTransform
+from PySide6.QtWidgets import QFrame, QGraphicsItem, QGraphicsView, QInputDialog, QMainWindow, QMenu, QStyleOptionGraphicsItem
 from PySide6.QtSvg import QSvgRenderer
 from core.config import (
     CELL, UNITS_PER_FT, LEVELS, ZOOM_MIN, ZOOM_MAX, STATUS_COLORS,
@@ -9,14 +9,15 @@ from core.config import (
     HAZARD_PRESETS, LIGHT_PRESETS, Zoom, fmt_len, worldgen,
 )
 from core.math_utils import Snap, level_for_zoom, snap_point_to_grid
+from core.tablet import TABLET_CFG, pressure_width_multiplier
 from map_canvas.canvas_items import (
     TokenItem, BuildingItem, RoadItem, FenceItem, DoorWallItem,
     PropItem, TerrainItem, RevealItem, UnderlayItem, StrokeItem,
     HazardItem, PinItem,
 )
-from map_canvas.vision import draw_overlay
+from map_canvas.vision import Vision, draw_overlay, draw_overlay_for_rect
 from map_canvas.elevation import Elevation, draw_2d_contours, surface_elevation_ft
-from map_canvas.world_assets import Atlas, PROP_UNITS, get_prop_asset, draw_world
+from map_canvas.world_assets import Atlas, PROP_UNITS, get_prop_asset, draw_world, _WORLD_TILE_PYRAMID
 from map_canvas.overlays import (
     Pointer, Ruler, Template, Chalk,
     chalk_begin, chalk_move, chalk_end, draw_chalk,
@@ -45,16 +46,46 @@ class MapView(QGraphicsView):
         self._hover_scene_pt = None
         self.erase_filter = "all"
         self._pan = self._pan_btn = None
+        self._pan_origin = None
+        self._pan_moved = False
+        self._suppress_ctx_menu = False
         self._space = False
+        # Native Pen Display / XP-Pen Artist 13.3 Pro stylus state
+        self._tablet_drawing = False
+        self._tablet_last_pressure = 0.5
+        self._tablet_pre_eraser_tool = None
+        self._stylus_in_use = False
+        self._stylus_press_vp = None
         self._cur = self._start = self._end = None
         self._erased, self._press_pos = [], {}
         self._calibrating_underlay = None
         self._is_navigating = False
         self._suppress_view_notify = False
+        # Two-Layer Foveated Motion Compositor:
+        # 1) Low-res Surround Buffer (~3x3 screens = 1 full screen beyond every edge, ~4 MB RAM)
+        #    so panning & zooming out ALWAYS reveal pre-rendered buildings/roads/terrain with ZERO blank edges!
+        # 2) Crisp High-Res Viewport Center (~0.85x) layered on top, snapping to 100% native AA detail on settle
+        #    while anything off-screen automatically returns to the compact low-res surround buffer.
+        self._proxy_pm = None
+        self._proxy_rect = None
+        self._proxy_z = 0.0
+        self._proxy_active = False
+        self._capturing_proxy = False
+        self._surround_pm = None
+        self._surround_rect = None
+        self._surround_z = 0.0
+        self._surround_vis_sig = None
+        self._surround_dirty = True
+        self._surround_idle_timer = QTimer(self)
+        self._surround_idle_timer.setSingleShot(True)
+        self._surround_idle_timer.setInterval(180)
+        self._surround_idle_timer.timeout.connect(self._on_surround_idle_bake)
         self._nav_settle_timer = QTimer(self)
         self._nav_settle_timer.setSingleShot(True)
-        self._nav_settle_timer.setInterval(110)
+        self._nav_settle_timer.setInterval(120)
         self._nav_settle_timer.timeout.connect(self._on_dm_nav_settled)
+        if undo is not None and hasattr(undo, "indexChanged"):
+            undo.indexChanged.connect(self._on_scene_mutated_invalidate)
         self.setFrameShape(QFrame.NoFrame)
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.setOptimizationFlags(
@@ -65,23 +96,390 @@ class MapView(QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        self.viewport().setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.viewport().setAttribute(Qt.WA_TabletTracking, True)
+        self.viewport().setAutoFillBackground(False)
         self.setMouseTracking(True)
         self.set_tool("select")
 
-    def _begin_dm_fast_nav(self):
+    def _on_scene_mutated_invalidate(self, _idx=0):
+        self.invalidate_surround_buffer(rebake=True)
+        pw = getattr(self.main, "player_win", None)
+        if pw is not None and hasattr(pw, "view") and hasattr(pw.view, "invalidate_surround_buffer"):
+            pw.view.invalidate_surround_buffer(rebake=True)
+
+    def invalidate_surround_buffer(self, rebake: bool = True):
+        """Mark the off-screen low-res surround buffer stale (or free it when clearing/switching worlds)."""
+        self._surround_dirty = True
+        if not rebake:
+            self._surround_pm = None
+            self._surround_rect = None
+            self._surround_z = 0.0
+            if hasattr(self, "_surround_idle_timer"):
+                try:
+                    self._surround_idle_timer.stop()
+                except RuntimeError:
+                    pass
+            return
+        if not self._is_navigating and not self._capturing_proxy and self.isVisible():
+            if hasattr(self, "_surround_idle_timer"):
+                try:
+                    self._surround_idle_timer.start(220)
+                except RuntimeError:
+                    pass
+
+    def _on_surround_idle_bake(self):
+        """Quietly pre-bake the 3x3 low-res surround buffer while idle so the next pan/zoom starts at 0 ms."""
+        if self._is_navigating or self._capturing_proxy or not self.isVisible():
+            return
+        if self.scene() is None:
+            return
+        vp = self.viewport()
+        if vp.width() <= 0 or vp.height() <= 0:
+            return
+        cur_z = self.transform().m11()
+        vr = self.mapToScene(vp.rect()).boundingRect()
+        need_bake = self._surround_dirty or self._surround_pm is None or self._surround_rect is None
+        if not need_bake:
+            # Recenter surround buffer whenever the viewport drifted >30% off center or zoom changed >20%
+            c_old = self._surround_rect.center()
+            c_new = vr.center()
+            if (abs(c_new.x() - c_old.x()) > vr.width() * 0.30
+                    or abs(c_new.y() - c_old.y()) > vr.height() * 0.30):
+                need_bake = True
+            elif abs(cur_z - self._surround_z) / max(1e-9, self._surround_z) > 0.20:
+                need_bake = True
+        if need_bake:
+            self._refresh_surround_buffer()
+
+    def _render_scene_region(self, scene_rect: QRectF, out_w: int, out_h: int, cur_z: float, low_res: bool = False) -> QPixmap:
+        """Render an arbitrary scene rectangle (center high-res OR 3x3 low-res surround) with strict GM/Player privacy."""
+        bg_col = QColor("#1e2127") if self.dark else QColor("#f5f0e6")
+        is_pv = bool(self.viewport().property("player_view"))
+        pm = QPixmap(max(16, int(out_w)), max(16, int(out_h)))
+        pm.fill(bg_col)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+
+        sx = pm.width() / max(1e-6, scene_rect.width())
+        sy = pm.height() / max(1e-6, scene_rect.height())
+        tf = QTransform()
+        tf.scale(sx, sy)
+        tf.translate(-scene_rect.left(), -scene_rect.top())
+
+        prev_pv = Zoom.painting_player_view
+        prev_dm_nav = Zoom.dm_nav
+        prev_tv_nav = Zoom.tv_nav
+        prev_bs = Zoom.baking_surround
+        Zoom.painting_player_view = is_pv
+        Zoom.baking_surround = bool(low_res)
+        if is_pv:
+            Zoom.tv_nav = True
+        else:
+            Zoom.dm_nav = True
+        try:
+            # 1. World terrain pyramid, rivers, highways, elevation contours & optional grid
+            p.save()
+            p.setTransform(tf)
+            if Atlas.current is not None:
+                try:
+                    draw_world(self, p, scene_rect, scene_rect=scene_rect, scale_override=sx)
+                except Exception:
+                    pass
+            if Elevation.show_contours:
+                try:
+                    draw_2d_contours(self, p, scene_rect, sx, Atlas.current)
+                except Exception:
+                    pass
+            if not low_res:
+                MapView._draw_grid_lines(self, p, scene_rect, cur_z)
+            p.restore()
+
+            # 2. Scene items (merged roads, terrain, buildings, props, tokens, pins) above macro cull threshold.
+            # Direct AscendingOrder paint loop avoids PySide6/Python 3.14 QGraphicsScene::render Shiboken bugs
+            # AND lets us skip redundant RoadItem calls + off-screen PinItems for ~3x faster surround baking!
+            if cur_z >= 0.014 and self.scene() is not None:
+                RoadItem.begin_view_paint(self, paint_rect=scene_rect)
+                opt = QStyleOptionGraphicsItem()
+                scale_ratio = sx / max(1e-6, cur_z)
+                try:
+                    for it in self.scene().items(
+                        scene_rect,
+                        Qt.IntersectsItemBoundingRect,
+                        Qt.AscendingOrder,
+                    ):
+                        if not it.isVisible():
+                            continue
+                        if low_res and isinstance(it, PinItem):
+                            continue
+                        if isinstance(it, RoadItem) and RoadItem._drawn_epoch == RoadItem._paint_epoch and it.opacity() >= 0.99:
+                            continue
+                        p.save()
+                        if it.flags() & QGraphicsItem.ItemIgnoresTransformations:
+                            pt_px = tf.map(it.scenePos())
+                            it_tf = QTransform()
+                            it_tf.translate(pt_px.x(), pt_px.y())
+                            if abs(scale_ratio - 1.0) > 1e-3:
+                                it_tf.scale(scale_ratio, scale_ratio)
+                            p.setTransform(it_tf)
+                        else:
+                            p.setTransform(it.sceneTransform() * tf)
+                        op = it.opacity()
+                        if op < 0.999:
+                            p.setOpacity(op)
+                        it.paint(p, opt, None)
+                        p.restore()
+                finally:
+                    RoadItem._paint_rect_override = None
+
+            # 3. Bake Night tint, dynamic lights & Fog of War ONCE into the buffer so panning/zooming
+            #    incurs 0.00 ms per-frame fog overhead with zero fog seam between center and surround!
+            draw_overlay_for_rect(p, scene_rect, tf, pm.width(), pm.height(), is_pv)
+        finally:
+            Zoom.painting_player_view = prev_pv
+            Zoom.dm_nav = prev_dm_nav
+            Zoom.tv_nav = prev_tv_nav
+            Zoom.baking_surround = prev_bs
+            p.end()
+        return pm
+
+    def _bump_settle_timers(self):
+        """Restart active settle timers after a capture so a busy frame never causes back-to-back recaptures."""
+        if hasattr(self, "_nav_settle_timer") and self._nav_settle_timer.isActive():
+            self._nav_settle_timer.start()
+        if hasattr(self, "_mirror_settle_timer") and self._mirror_settle_timer.isActive():
+            self._mirror_settle_timer.start()
+        main_win = getattr(self, "main", None)
+        if main_win is not None:
+            dm_v = getattr(main_win, "view", None)
+            if dm_v is not None and dm_v is not self and hasattr(dm_v, "_nav_settle_timer") and dm_v._nav_settle_timer.isActive():
+                dm_v._nav_settle_timer.start()
+            pw = getattr(main_win, "player_win", None)
+            if pw is not None:
+                pv = getattr(pw, "view", None)
+                if pv is not None and pv is not self and hasattr(pv, "_mirror_settle_timer") and pv._mirror_settle_timer.isActive():
+                    pv._mirror_settle_timer.start()
+
+    def _refresh_surround_buffer(self):
+        """Bake a 3x3-screen (1 full screen margin on all 4 sides) low-res surround buffer (~4 MB RAM)."""
+        if self._capturing_proxy:
+            return
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        if vw <= 0 or vh <= 0:
+            return
+        cur_z = self.transform().m11()
+        vr = self.mapToScene(vp.rect()).boundingRect()
+        if vr.width() <= 1e-3 or vr.height() <= 1e-3:
+            return
+        # 1.0x full viewport margin on EVERY side -> 3.0x width x 3.0x height surrounding canvas!
+        expanded_vr = vr.adjusted(-vr.width(), -vr.height(), vr.width(), vr.height())
+        is_pv = bool(vp.property("player_view"))
+        max_side = 1080.0 if is_pv else 1280.0
+        s_scale = min(0.35, max_side / max(1.0, float(max(vw * 3, vh * 3))))
+        sw = max(96, int(round(vw * 3.0 * s_scale)))
+        sh = max(96, int(round(vh * 3.0 * s_scale)))
+
+        self._capturing_proxy = True
+        try:
+            pm = MapView._render_scene_region(self, expanded_vr, sw, sh, cur_z, low_res=True)
+        finally:
+            self._capturing_proxy = False
+        self._surround_pm = pm
+        self._surround_rect = expanded_vr
+        self._surround_z = cur_z
+        self._surround_vis_sig = (Vision.version, Vision.night, Vision.fog_on, Vision.show_on_dm)
+        self._surround_dirty = False
+        MapView._bump_settle_timers(self)
+
+    def _refresh_nav_proxy(self):
+        """Render the crisp high-res viewport center snapshot (composited over the 3x3 low-res surround buffer)."""
+        if self._capturing_proxy:
+            return
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        if vw <= 0 or vh <= 0:
+            return
+        cur_z = self.transform().m11()
+        vr = self.mapToScene(vp.rect()).boundingRect()
+        if vr.width() <= 1e-3 or vr.height() <= 1e-3:
+            return
+        is_pv = bool(vp.property("player_view"))
+        max_side = 1152.0 if is_pv else 1280.0
+        base_scale = 0.75 if is_pv else 0.84
+        scale_p = min(base_scale, max_side / max(1.0, float(max(vw, vh))))
+        pw = max(64, int(round(vw * scale_p)))
+        ph = max(64, int(round(vh * scale_p)))
+
+        self._capturing_proxy = True
+        try:
+            pm = MapView._render_scene_region(self, vr, pw, ph, cur_z, low_res=False)
+        finally:
+            self._capturing_proxy = False
+        self._proxy_pm = pm
+        self._proxy_rect = vr
+        self._proxy_z = cur_z
+        MapView._bump_settle_timers(self)
+
+    def _begin_dm_fast_nav(self, capture_proxy: bool = False):
+        if hasattr(self, "_surround_idle_timer"):
+            try:
+                self._surround_idle_timer.stop()
+            except RuntimeError:
+                pass
         if not self._is_navigating:
             self._is_navigating = True
+            Zoom.dm_nav = True
             self.setRenderHint(QPainter.Antialiasing, False)
+            self.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        if capture_proxy and not self._proxy_active:
+            self._proxy_active = True
+            self._proxy_pm = None
+            self._proxy_rect = None
+            self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self._nav_settle_timer.start()
 
     def _on_dm_nav_settled(self):
         self._is_navigating = False
+        Zoom.dm_nav = False
+        if self._proxy_active:
+            self._proxy_active = False
+            self._proxy_pm = None
+            self._proxy_rect = None
+            self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
         self.setRenderHint(QPainter.Antialiasing, True)
+        self.setRenderHint(QPainter.SmoothPixmapTransform, True)
         if getattr(self.main, "ready", False):
             self.main.refresh_token_geometry()
             if getattr(self.main, "mirror", False) and getattr(self.main, "player_win", None) is not None:
                 self.main.sync_player_view(fast=False)
+            if hasattr(self.main, "schedule_detail"):
+                self.main.schedule_detail()
         self.viewport().update()
+        # Quietly recenter/refresh the 3x3 low-res surround buffer after crisp detail snaps back!
+        if hasattr(self, "_surround_idle_timer"):
+            try:
+                self._surround_idle_timer.start(180)
+            except RuntimeError:
+                pass
+
+    def _paint_nav_proxy(self) -> bool:
+        if not (self._proxy_active and not self._capturing_proxy):
+            return False
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        if vw <= 0 or vh <= 0:
+            return False
+        cur_z = self.transform().m11()
+        vr = self.mapToScene(vp.rect()).boundingRect()
+        is_pv = bool(vp.property("player_view"))
+
+        vis_sig = (Vision.version, Vision.night, Vision.fog_on, Vision.show_on_dm)
+        # 1. Ensure the 3x3 low-res surround buffer covers the viewport with >= 10% safety margin on all 4 sides
+        #    so panning/zooming out NEVER hits a blank edge!
+        need_surround = (
+            self._surround_pm is None
+            or self._surround_pm.isNull()
+            or self._surround_rect is None
+            or self._surround_dirty
+            or getattr(self, "_surround_vis_sig", None) != vis_sig
+        )
+        if not need_surround:
+            s_ratio = cur_z / max(1e-9, self._surround_z)
+            safe_inner = self._surround_rect.adjusted(
+                vr.width() * 0.10, vr.height() * 0.10,
+                -vr.width() * 0.10, -vr.height() * 0.10,
+            )
+            if s_ratio > 2.35 or s_ratio < 0.42 or not safe_inner.contains(vr):
+                need_surround = True
+        if need_surround:
+            MapView._refresh_surround_buffer(self)
+            # Refresh the crisp center whenever we recenter the surround buffer too
+            MapView._refresh_nav_proxy(self)
+
+        # 2. Ensure the crisp center snapshot stays sharp across >2x zoom steps
+        need_center = (self._proxy_pm is None or self._proxy_pm.isNull() or self._proxy_rect is None)
+        if not need_center:
+            c_ratio = cur_z / max(1e-9, self._proxy_z)
+            z_hi = 2.35 if is_pv else 2.15
+            z_lo = 0.42 if is_pv else 0.46
+            if c_ratio > z_hi or c_ratio < z_lo:
+                need_center = True
+        if need_center:
+            MapView._refresh_nav_proxy(self)
+
+        has_sur = (self._surround_pm is not None and not self._surround_pm.isNull() and self._surround_rect is not None)
+        has_ctr = (self._proxy_pm is not None and not self._proxy_pm.isNull() and self._proxy_rect is not None)
+        if not has_sur and not has_ctr:
+            return False
+
+        vp_tf = self.viewportTransform()
+        vrect = vp.rect()
+        vrect_f = QRectF(vrect)
+        p = QPainter(vp)
+
+        # Fallback background only if extreme jump momentarily exceeded the 3x3 surround rect
+        if not has_sur or not self._surround_rect.contains(vr):
+            p.fillRect(vrect, QColor("#1e2127") if self.dark else QColor("#f5f0e6"))
+
+        dst_c = vp_tf.mapRect(self._proxy_rect) if has_ctr else QRectF()
+        ctr_vis = has_ctr and dst_c.intersects(vrect_f)
+
+        # Layer 1: Low-res 3x3 surround buffer (unclipped fast-path blit — skipped entirely if crisp center covers screen!)
+        ctr_covers_all = ctr_vis and dst_c.contains(vrect_f)
+        if has_sur and not ctr_covers_all:
+            dst_s = vp_tf.mapRect(self._surround_rect)
+            vis_dst_s = dst_s.intersected(vrect_f)
+            if not vis_dst_s.isEmpty() and dst_s.width() > 1e-3 and dst_s.height() > 1e-3:
+                sw_px = float(self._surround_pm.width())
+                sh_px = float(self._surround_pm.height())
+                u0 = (vis_dst_s.left() - dst_s.left()) / dst_s.width() * sw_px
+                v0 = (vis_dst_s.top() - dst_s.top()) / dst_s.height() * sh_px
+                u1 = (vis_dst_s.right() - dst_s.left()) / dst_s.width() * sw_px
+                v1 = (vis_dst_s.bottom() - dst_s.top()) / dst_s.height() * sh_px
+                src_s = QRectF(u0, v0, max(1.0, u1 - u0), max(1.0, v1 - v0))
+                p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+                p.drawPixmap(vis_dst_s, self._surround_pm, src_s)
+
+        # Layer 2: Crisp high-res viewport center on top (clipped to visible on-screen sub-rect!)
+        if ctr_vis:
+            vis_dst_c = dst_c.intersected(vrect_f)
+            if not vis_dst_c.isEmpty() and dst_c.width() > 1e-3 and dst_c.height() > 1e-3:
+                cw_px = float(self._proxy_pm.width())
+                ch_px = float(self._proxy_pm.height())
+                cu0 = (vis_dst_c.left() - dst_c.left()) / dst_c.width() * cw_px
+                cv0 = (vis_dst_c.top() - dst_c.top()) / dst_c.height() * ch_px
+                cu1 = (vis_dst_c.right() - dst_c.left()) / dst_c.width() * cw_px
+                cv1 = (vis_dst_c.bottom() - dst_c.top()) / dst_c.height() * ch_px
+                src_c = QRectF(cu0, cv0, max(1.0, cu1 - cu0), max(1.0, cv1 - cv0))
+                p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+                p.drawPixmap(vis_dst_c, self._proxy_pm, src_c)
+
+        # Layer 3: Ultra-light live transient overlays only (Chalk/Ruler/Pings & macro town names < 0.014;
+        #          Fog/Night are already baked seamlessly into Layers 1 & 2, and full GM callouts snap back on settle!)
+        if Chalk.strokes or Ruler.active or Template.active or (not is_pv and cur_z < 0.014):
+            p.save()
+            p.setTransform(vp_tf)
+            draw_chalk(self, p)
+            draw_ruler_and_template(self, p)
+            draw_pings(self, p)
+            if not is_pv and cur_z < 0.014:
+                self._draw_macro_world_overlay(p)
+            p.restore()
+        p.end()
+        return True
+
+    def paintEvent(self, event):
+        prev_pv = Zoom.painting_player_view
+        Zoom.painting_player_view = False
+        try:
+            if self._paint_nav_proxy():
+                return
+            RoadItem.begin_view_paint(self)
+            super().paintEvent(event)
+        finally:
+            Zoom.painting_player_view = prev_pv
 
     def delete_selected(self):
         items = [i for i in self.scene().selectedItems() if not getattr(i, "locked", False)]
@@ -142,7 +540,7 @@ class MapView(QGraphicsView):
         new_z = max(ZOOM_MIN, min(ZOOM_MAX, cur * factor))
         if abs(new_z - cur) < 1e-9 * max(1.0, cur):
             return
-        self._begin_dm_fast_nav()
+        self._begin_dm_fast_nav(capture_proxy=True)
         vp_rect = self.viewport().rect()
         if center or vp_pos is None:
             vp_qpt = vp_rect.center()
@@ -233,8 +631,9 @@ class MapView(QGraphicsView):
         if w is None:
             return
 
-        on_tv = bool(self.viewport().property("player_view"))
-        start_name = "" if on_tv else str(getattr(w, "starting_town_name", "") or "")
+        on_tv = Zoom.painting_player_view or bool(self.viewport().property("player_view"))
+        # Hide macro Starting Town pin once zoomed into street-level view where the 12 individual Starting Locations shine
+        start_name = "" if (on_tv or scale >= 0.045) else str(getattr(w, "starting_town_name", "") or "")
         draw_macro_lines = scale < 0.015
         towns_src = []
         start_added = False
@@ -263,66 +662,17 @@ class MapView(QGraphicsView):
                 towns_src.append({"x": s.x * UNITS_PER_FT, "y": s.y * UNITS_PER_FT, "name": s.name, "kind": "village"})
 
         counties = getattr(w, "counties", []) if scale < 0.0045 else []
-        macro_hw_path = None
-        macro_riv_path = None
-        if draw_macro_lines:
-            mp_cache = getattr(self, "_macro_paths_cache", None)
-            mp_key = (id(w), len(getattr(w, "highways", ())), len(getattr(w, "rivers", ())))
-            if mp_cache is not None and mp_cache[0] == mp_key:
-                macro_hw_path, macro_riv_path = mp_cache[1], mp_cache[2]
-            else:
-                hw_p = QPainterPath()
-                for road in getattr(w, "highways", []):
-                    pts = road.get("pts", []) if isinstance(road, dict) else []
-                    if len(pts) >= 2:
-                        hw_p.moveTo(pts[0][0] * UNITS_PER_FT, pts[0][1] * UNITS_PER_FT)
-                        for px, py in pts[1:]:
-                            hw_p.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
-                riv_p = QPainterPath()
-                for riv in getattr(w, "rivers", []):
-                    pts = riv.get("pts", []) if isinstance(riv, dict) else []
-                    if len(pts) >= 2:
-                        riv_p.moveTo(pts[0][0] * UNITS_PER_FT, pts[0][1] * UNITS_PER_FT)
-                        for px, py in pts[1:]:
-                            riv_p.lineTo(px * UNITS_PER_FT, py * UNITS_PER_FT)
-                macro_hw_path = hw_p if not hw_p.isEmpty() else None
-                macro_riv_path = riv_p if not riv_p.isEmpty() else None
-                self._macro_paths_cache = (mp_key, macro_hw_path, macro_riv_path)
-
-        if not (towns_src or macro_hw_path is not None or macro_riv_path is not None or counties):
+        if not (towns_src or counties):
             return
 
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-
-        # 1. Macro highways (single cached QPainterPath instead of rebuilding 200 paths every frame!)
-        if macro_hw_path is not None:
-            border_pen = QPen(QColor("#1e2026"), 4.2)
-            border_pen.setCosmetic(True)
-            border_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            border_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(border_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(macro_hw_path)
-
-            core_pen = QPen(QColor("#64748b"), 2.0)
-            core_pen.setCosmetic(True)
-            core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            core_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(core_pen)
-            painter.drawPath(macro_hw_path)
-
-        # 2. Macro rivers (single cached QPainterPath)
-        if macro_riv_path is not None:
-            river_pen = QPen(QColor("#2576c4"), 2.2)
-            river_pen.setCosmetic(True)
-            river_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(river_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(macro_riv_path)
-
         painter.resetTransform()
-        vp_rect = self.viewport().rect().adjusted(-140, -50, 140, 50)
+        vp = self.viewport()
+        dev = painter.device()
+        if dev is not None and vp.width() > 0 and vp.height() > 0 and (dev.width() != vp.width() or dev.height() != vp.height()):
+            painter.scale(dev.width() / float(vp.width()), dev.height() / float(vp.height()))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        vp_rect = vp.rect().adjusted(-140, -50, 140, 50)
 
         # 3. County watermarks + style subtitle on state-scale views
         if counties:
@@ -422,6 +772,7 @@ class MapView(QGraphicsView):
         painter.restore()
 
     def drawBackground(self, p, rect):
+        RoadItem.begin_view_paint(self)
         p.fillRect(rect, QColor("#1e2127") if self.dark else QColor("#f5f0e6"))
         if Atlas.current is not None:
             try:
@@ -437,8 +788,11 @@ class MapView(QGraphicsView):
                 draw_2d_contours(self, p, vr, self.transform().m11(), Atlas.current)
             except Exception:
                 pass
-        g = LEVELS[level_for_zoom(self.transform().m11())][1] * UNITS_PER_FT
-        step = g * self.transform().m11()
+        MapView._draw_grid_lines(self, p, rect, self.transform().m11())
+
+    def _draw_grid_lines(self, p, rect, cur_z):
+        g = LEVELS[level_for_zoom(cur_z)][1] * UNITS_PER_FT
+        step = g * cur_z
         if not self.show_grid or Snap.grid_type == "none" or step < 4:
             return
         minor = QColor(255, 255, 255, 26) if self.dark else QColor(90, 70, 40, 50)
@@ -446,13 +800,12 @@ class MapView(QGraphicsView):
         l, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
 
         if Snap.grid_type == "square":
-            is_nav = bool(getattr(self, "_is_navigating", False))
             # Axis-aligned straight grid lines render ~4x faster and crisper with AA disabled!
             was_aa = bool(p.renderHints() & QPainter.Antialiasing)
             if was_aa:
                 p.setRenderHint(QPainter.Antialiasing, False)
             minor_lines, major_lines = [], []
-            draw_minor = (step >= 10) and not is_nav
+            draw_minor = (step >= 10)
             for i in range(math.floor(l / g), math.ceil(r / g) + 1):
                 if i % 5 == 0:
                     major_lines.append(QLineF(i * g, t, i * g, b))
@@ -528,6 +881,152 @@ class MapView(QGraphicsView):
             p.drawRect(QRectF(-pw / 2.0, -ph / 2.0, pw, ph))
             p.restore()
         self._draw_macro_world_overlay(p)
+        self._draw_starting_zone_overlay(p)
+
+    def _draw_starting_zone_overlay(self, painter: QPainter) -> None:
+        """GM-only screen-space numbered beacons & collision-free callout banners for all 12 Starting Town locations."""
+        if Zoom.painting_player_view or bool(self.viewport().property("player_view")):
+            return
+        scale = self.transform().m11()
+        if scale < 0.015:
+            return
+        sc = self.scene()
+        if sc is None:
+            return
+        candidates = BuildingItem._START_ZONE_ITEMS
+        if not candidates:
+            return
+        vp_rect = self.viewport().rect()
+        vr = self.mapToScene(vp_rect.adjusted(-160, -120, 160, 120)).boundingRect()
+
+        sz_buildings = []
+        active_flr = Floors.active
+        for it in list(candidates):
+            try:
+                if it.scene() is not sc or not it.start_zone_job:
+                    continue
+                if (getattr(it, "floor", "1F") or "1F") != active_flr:
+                    continue
+                sbr = it.sceneBoundingRect()
+            except RuntimeError:
+                BuildingItem._START_ZONE_ITEMS.discard(it)
+                continue
+            if not vr.intersects(sbr):
+                continue
+            sp = self.mapFromScene(sbr.center())
+            sz_buildings.append((float(sp.y()), float(sp.x()), it))
+        if not sz_buildings:
+            return
+        sz_buildings.sort(key=lambda t: (t[0], t[1]))
+
+        painter.save()
+        painter.resetTransform()
+        vp_w, vp_h = self.viewport().width(), self.viewport().height()
+        dev = painter.device()
+        if dev is not None and vp_w > 0 and vp_h > 0 and (dev.width() != vp_w or dev.height() != vp_h):
+            painter.scale(dev.width() / float(vp_w), dev.height() / float(vp_h))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        num_font = getattr(self, "_sz_num_font", None)
+        if num_font is None:
+            num_font = QFont("Sans Serif", 8, QFont.Weight.Bold)
+            lbl_font = QFont("Sans Serif", 9, QFont.Weight.Bold)
+            self._sz_num_font = num_font
+            self._sz_lbl_font = lbl_font
+            self._sz_fm_lbl = QFontMetrics(lbl_font)
+        lbl_font = self._sz_lbl_font
+        fm_lbl = self._sz_fm_lbl
+        placed_rects = []
+        # Reserve beacon circles first so callout pills never cover ANY building's numbered beacon!
+        beacon_rects = [QRectF(cx - 16.0, cy - 16.0, 32.0, 32.0) for cy, cx, _ in sz_buildings]
+        is_nav = bool(getattr(self, "_is_navigating", False))
+
+        # Generous candidate callout offsets around each building beacon (zero pill/beacon overlap!)
+        offsets = [
+            (0, -32), (0, 32), (0, -56), (0, 56),
+            (72, -26), (-72, -26), (72, 28), (-72, 28),
+            (110, 0), (-110, 0), (96, -46), (-96, -46),
+            (96, 46), (-96, 46), (0, -82), (0, 82),
+            (130, -28), (-130, -28), (130, 28), (-130, 28),
+            (0, -108), (0, 108),
+        ]
+
+        for idx_i, (cy, cx, b) in enumerate(sz_buildings, 1):
+            sz_col = QColor(getattr(b, "start_zone_color", "") or "#facc15")
+            raw_job = str(b.start_zone_job)
+            # Extract leading number if formatted as "1 · IT", else use ordinal index
+            if "·" in raw_job and raw_job.split("·", 1)[0].strip().isdigit():
+                num_str = raw_job.split("·", 1)[0].strip()
+                job_clean = raw_job.split("·", 1)[1].strip()
+            else:
+                num_str = str(idx_i)
+                job_clean = raw_job
+            fac = str(b.label or b.kind or "").strip()
+            pill_txt = f"★ {num_str}. {job_clean} ({fac})" if (fac and fac.lower() not in job_clean.lower()) else f"★ {num_str}. {job_clean}"
+
+            # 1. Always draw the glowing numbered beacon badge right over the building center
+            glow = QColor(sz_col)
+            glow.setAlpha(90)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QPointF(cx, cy), 14.5, 14.5)
+
+            painter.setBrush(sz_col)
+            painter.setPen(QPen(QColor("#fef08a"), 2.0))
+            painter.drawEllipse(QPointF(cx, cy), 9.5, 9.5)
+            painter.setFont(num_font)
+            painter.setPen(QColor("#0b1120"))
+            painter.drawText(QRectF(cx - 10.0, cy - 10.0, 20.0, 20.0), Qt.AlignmentFlag.AlignCenter, num_str)
+
+            # 2. Collision-free labeled callout pill + leader line (skipped only during active drag for 60 FPS)
+            if is_nav or scale < 0.024:
+                continue
+            painter.setFont(lbl_font)
+            tw = fm_lbl.horizontalAdvance(pill_txt) + 14.0
+            th = fm_lbl.height() + 6.0
+            chosen = None
+            for ox, oy in offsets:
+                px = cx + ox - tw * 0.5
+                py = cy + oy - th * 0.5
+                # Keep inside visible viewport
+                px = max(6.0, min(float(vp_rect.width()) - tw - 6.0, px))
+                py = max(6.0, min(float(vp_rect.height()) - th - 6.0, py))
+                cand = QRectF(px, py, tw, th)
+                if any(cand.intersects(r.adjusted(-4.0, -3.0, 4.0, 3.0)) for r in placed_rects):
+                    continue
+                if any(cand.intersects(br) for br in beacon_rects):
+                    continue
+                chosen = cand
+                break
+            if chosen is None:
+                # Fallback stacked neatly above/below away from placed rects
+                px = max(6.0, min(float(vp_rect.width()) - tw - 6.0, cx - tw * 0.5))
+                py = max(6.0, cy + 36.0 + (idx_i % 4) * (th + 4.0))
+                chosen = QRectF(px, py, tw, th)
+            placed_rects.append(chosen)
+
+            # Sleek leader line connecting pill edge back to beacon
+            l_pen = QPen(sz_col, 1.6)
+            painter.setPen(l_pen)
+            painter.drawLine(QPointF(cx, cy), chosen.center())
+
+            # Re-draw beacon on top of leader line
+            painter.setBrush(sz_col)
+            painter.setPen(QPen(QColor("#fef08a"), 2.0))
+            painter.drawEllipse(QPointF(cx, cy), 9.5, 9.5)
+            painter.setFont(num_font)
+            painter.setPen(QColor("#0b1120"))
+            painter.drawText(QRectF(cx - 10.0, cy - 10.0, 20.0, 20.0), Qt.AlignmentFlag.AlignCenter, num_str)
+
+            # High-contrast dark frosted callout pill with job-color border
+            painter.setBrush(QColor(11, 17, 32, 238))
+            painter.setPen(QPen(sz_col, 1.8))
+            painter.drawRoundedRect(chosen, 6.0, 6.0)
+            painter.setFont(lbl_font)
+            painter.setPen(QColor("#fef9c3"))
+            painter.drawText(chosen, Qt.AlignmentFlag.AlignCenter, pill_txt)
+
+        painter.restore()
 
     def leaveEvent(self, e):
         super().leaveEvent(e)
@@ -543,6 +1042,8 @@ class MapView(QGraphicsView):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.main.on_dm_view_changed()
+        if hasattr(self.main, "_position_welcome_card"):
+            self.main._position_welcome_card()
 
     def wheelEvent(self, e):
         dy = e.angleDelta().y()
@@ -565,7 +1066,142 @@ class MapView(QGraphicsView):
             if self.main.rotate_selected_tokens_light(delta):
                 e.accept()
                 return
+        # XP-Pen Artist 13.3 Pro Red Dial default Brush Size keys ([ / ])
+        if e.key() in (Qt.Key_BracketLeft, Qt.Key_BracketRight):
+            step = -1 if e.key() == Qt.Key_BracketLeft else 1
+            self._adjust_active_brush_size(step)
+            e.accept()
+            return
         super().keyPressEvent(e)
+
+    def _adjust_active_brush_size(self, step: int):
+        """Adjust active Pen, Chalk, or Terrain brush size (XP-Pen Artist 13.3 Pro Red Dial [ / ] support)."""
+        t = self.tool
+        if t == "chalk":
+            Chalk.width = max(1, min(40, int(Chalk.width) + step))
+            if hasattr(self.main, "chalk_w"):
+                self.main.chalk_w.setValue(Chalk.width)
+            self.main.statusBar().showMessage(f"Chalk width: {Chalk.width} px")
+        elif t in ("terrain", "reveal"):
+            nv = max(1, min(30, int(self.terrain_brush) + step))
+            self.terrain_brush = nv
+            if hasattr(self.main, "terrain_w"):
+                self.main.terrain_w.setValue(nv)
+            self.main.statusBar().showMessage(f"Terrain brush: {nv} sq")
+        else:
+            nv = max(1, min(40, int(self.pen_width) + step))
+            self.pen_width = nv
+            if hasattr(self.main, "pen_w"):
+                self.main.pen_w.setValue(nv)
+            self.main.statusBar().showMessage(f"Pen width: {nv} px")
+
+    def viewportEvent(self, e):
+        """Handle native QTabletEvent from XP-Pen Artist 13.3 Pro / pen displays (pressure + auto-eraser + low jitter)."""
+        et = e.type()
+        if et in (QEvent.TabletPress, QEvent.TabletMove, QEvent.TabletRelease) and TABLET_CFG.get("enabled", True):
+            self._stylus_in_use = True
+            if self._handle_tablet_event(e):
+                return True
+        return super().viewportEvent(e)
+
+    def _handle_tablet_event(self, e) -> bool:
+        et = e.type()
+        pos_f = e.position()
+        pos = pos_f.toPoint()
+        sp = self.mapToScene(pos)
+        raw_p = max(0.0, min(1.0, float(e.pressure())))
+        is_eraser_tip = (e.pointerType() == QPointingDevice.PointerType.Eraser)
+        auto_erase = bool(TABLET_CFG.get("auto_eraser", True))
+
+        # Automatic Pen <-> Eraser switching for XP-Pen stylus barrel toggle / eraser tip
+        if auto_erase and is_eraser_tip and et == QEvent.TabletPress and self.tool != "eraser":
+            self._tablet_pre_eraser_tool = self.tool
+            self.main.set_tool("eraser")
+        elif (
+            auto_erase
+            and not is_eraser_tip
+            and self._tablet_pre_eraser_tool is not None
+            and et in (QEvent.TabletPress, QEvent.TabletMove)
+            and not self._tablet_drawing
+        ):
+            prev_t = self._tablet_pre_eraser_tool
+            self._tablet_pre_eraser_tool = None
+            self.main.set_tool(prev_t)
+
+        # Let stylus barrel buttons (Right / Middle pan & context menus) and non-pressure tools fall through
+        # cleanly to Qt's mouse pipeline with anti-jitter tap stabilization!
+        btns = e.buttons()
+        if et == QEvent.TabletPress:
+            self._stylus_press_vp = pos
+            if (btns & (Qt.RightButton | Qt.MiddleButton)) or self._space:
+                return False
+            if self._calibrating_underlay is not None:
+                return False
+            if self.tool == "pen" and TABLET_CFG.get("pressure_enabled", True):
+                self._tablet_drawing = True
+                self._tablet_last_pressure = max(0.05, raw_p)
+                pm = pressure_width_multiplier(self._tablet_last_pressure)
+                self._cur = StrokeItem(
+                    [sp, QPointF(sp.x() + 0.01, sp.y())],
+                    self.pen_color,
+                    self.pen_width * Snap.step / CELL,
+                    pressures=[pm, pm],
+                )
+                self._last = sp
+                self.scene().addItem(self._cur)
+                e.accept()
+                return True
+            if self.tool == "chalk" and Chalk.mode == "Pen" and TABLET_CFG.get("pressure_enabled", True):
+                self._tablet_drawing = True
+                self._tablet_last_pressure = max(0.05, raw_p)
+                pm = pressure_width_multiplier(self._tablet_last_pressure)
+                chalk_begin(sp, self.transform().m11(), pressure=pm)
+                self.main.refresh_views()
+                e.accept()
+                return True
+            return False
+
+        if et == QEvent.TabletMove:
+            self._hover_scene_pt = sp
+            if not self._tablet_drawing:
+                return False
+            # Exponential smoothing prevents 8,192-level jitter from creating spiky strokes
+            sm_p = 0.65 * raw_p + 0.35 * self._tablet_last_pressure
+            self._tablet_last_pressure = sm_p
+            pm = pressure_width_multiplier(sm_p)
+            if self.tool == "pen" and self._cur is not None:
+                if (sp - self._last).manhattanLength() * self.transform().m11() >= 1.5:
+                    self._cur.add_point(sp, pressure=pm)
+                    self._last = sp
+            elif self.tool == "chalk":
+                chalk_move(sp, self.transform().m11(), pressure=pm)
+                self.main.refresh_views()
+            self.show_status(sp)
+            e.accept()
+            return True
+
+        if et == QEvent.TabletRelease:
+            self._stylus_press_vp = None
+            if self._tablet_drawing:
+                self._tablet_drawing = False
+                if self.tool == "pen" and self._cur is not None:
+                    item = self._cur
+                    self._cur = None
+                    self.scene().removeItem(item)
+                    if hasattr(item, "floor"):
+                        item.floor = Floors.active
+                    self.undo.push(AddCommand(self.scene(), [item], "Draw (Stylus)"))
+                elif self.tool == "chalk":
+                    chalk_end()
+                e.accept()
+                return True
+            if auto_erase and is_eraser_tip and self._tablet_pre_eraser_tool is not None:
+                prev_t = self._tablet_pre_eraser_tool
+                self._tablet_pre_eraser_tool = None
+                QTimer.singleShot(0, lambda pt=prev_t: self.main.set_tool(pt))
+            return False
+
+        return False
 
     def keyReleaseEvent(self, e):
         if e.key() == Qt.Key_Space and not e.isAutoRepeat():
@@ -628,6 +1264,10 @@ class MapView(QGraphicsView):
         return None
 
     def contextMenuEvent(self, e):
+        if getattr(self, "_suppress_ctx_menu", False):
+            self._suppress_ctx_menu = False
+            e.accept()
+            return
         it = self._top_active_item(e.pos())
         sel = [x for x in self.scene().selectedItems() if hasattr(x, "to_dict")]
         if isinstance(it, PinItem):
@@ -847,6 +1487,9 @@ class MapView(QGraphicsView):
         pos = e.position().toPoint()
         if e.button() in (Qt.MiddleButton, Qt.RightButton) or (e.button() == Qt.LeftButton and self._space):
             self._pan, self._pan_btn = pos, e.button()
+            self._pan_origin = pos
+            self._pan_moved = False
+            self._suppress_ctx_menu = False
             self.viewport().setCursor(Qt.ClosedHandCursor)
             e.accept()
             return
@@ -978,13 +1621,27 @@ class MapView(QGraphicsView):
             if not (e.buttons() & (Qt.MiddleButton | Qt.RightButton)) and not self._space:
                 self._clear_sticky_pan()
                 return
+            deadzone = int(TABLET_CFG.get("jitter_deadzone_px", 6)) if self._stylus_in_use else 3
+            if not self._pan_moved and self._pan_origin is not None:
+                if (pos - self._pan_origin).manhattanLength() <= deadzone:
+                    return
+                self._pan_moved = True
+                if self._pan_btn == Qt.RightButton:
+                    self._suppress_ctx_menu = True
+                self._pan = pos
+                return
             d = pos - self._pan
             if d.x() != 0 or d.y() != 0:
                 self._pan = pos
-                self._begin_dm_fast_nav()
+                self._begin_dm_fast_nav(capture_proxy=True)
                 h, v = self.horizontalScrollBar(), self.verticalScrollBar()
-                h.setValue(h.value() - d.x())
-                v.setValue(v.value() - d.y())
+                self._suppress_view_notify = True
+                try:
+                    h.setValue(h.value() - d.x())
+                    v.setValue(v.value() - d.y())
+                finally:
+                    self._suppress_view_notify = False
+                self.main.on_dm_view_changed()
             return
         sp = self.mapToScene(pos)
         self._hover_scene_pt = sp
@@ -1004,6 +1661,17 @@ class MapView(QGraphicsView):
 
         t = self.tool
         if not (e.buttons() & Qt.LeftButton) or t == "select":
+            # Stylus anti-jitter tap stabilizer: prevent tiny 1-6px pen hand tremor from nudging tokens on tap!
+            if (
+                t == "select"
+                and (e.buttons() & Qt.LeftButton)
+                and self._stylus_in_use
+                and self._stylus_press_vp is not None
+            ):
+                dz = int(TABLET_CFG.get("jitter_deadzone_px", 6))
+                if (pos - self._stylus_press_vp).manhattanLength() <= dz:
+                    return
+                self._stylus_press_vp = None
             super().mouseMoveEvent(e)
         elif t == "measure" and Ruler.active:
             Ruler.end = self.snap_pt(sp)
@@ -1061,7 +1729,11 @@ class MapView(QGraphicsView):
     def mouseReleaseEvent(self, e):
         if self._pan is not None:
             if e.button() == self._pan_btn:
+                if self._pan_moved and self._pan_btn == Qt.RightButton:
+                    self._suppress_ctx_menu = True
                 self._pan = None
+                self._pan_origin = None
+                self._pan_moved = False
                 self.refresh_cursor()
             return
         if e.button() != Qt.LeftButton:
@@ -1088,6 +1760,7 @@ class MapView(QGraphicsView):
         t = self.tool
         if t == "select":
             super().mouseReleaseEvent(e)
+            was_dragging = bool(Snap.dragging)
             Snap.dragging = False
             moves = []
             for it, old in self._press_pos.items():
@@ -1101,6 +1774,9 @@ class MapView(QGraphicsView):
             self._press_pos = {}
             if moves:
                 self.undo.push(MoveCommand(moves))
+            if was_dragging:
+                # Snap fog-of-war back from fast drag resolution to crisp settled AA immediately on drop
+                self.main.refresh_views()
         elif t in ("pen", "line", "rect", "road", "fence", "doorwall", "building", "terrain", "reveal") and self._cur:
             item, self._cur = self._cur, None
             self.scene().removeItem(item)
@@ -1166,6 +1842,9 @@ class PlayerView(QGraphicsView):
         super().__init__(scene)
         self.main = main
         self.viewport().setProperty("player_view", True)
+        self.viewport().setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.viewport().setAttribute(Qt.WA_TabletTracking, True)
+        self.viewport().setAutoFillBackground(False)
         self.viewport().setCursor(Qt.OpenHandCursor)
         self.viewport().setMouseTracking(True)
         self.setFrameShape(QFrame.NoFrame)
@@ -1176,6 +1855,7 @@ class PlayerView(QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        self._last_synced_rect = None
         self.setInteractive(False)
         self.setTransformationAnchor(QGraphicsView.NoAnchor)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -1184,31 +1864,50 @@ class PlayerView(QGraphicsView):
         self._draw = False
         self._measuring = False
         self._is_navigating = False
+        self._proxy_pm = None
+        self._proxy_rect = None
+        self._proxy_z = 0.0
+        self._proxy_active = False
+        self._capturing_proxy = False
+        self._surround_pm = None
+        self._surround_rect = None
+        self._surround_z = 0.0
+        self._surround_vis_sig = None
+        self._surround_dirty = True
+        self._surround_idle_timer = QTimer(self)
+        self._surround_idle_timer.setSingleShot(True)
+        self._surround_idle_timer.setInterval(210)
+        self._surround_idle_timer.timeout.connect(self._on_surround_idle_bake)
         self._hold_pos = None
         self._hold_scene_pt = None
 
         # Debounce heavy sync/detail/antialias restore after panning or zooming so 60 FPS stays silky smooth
         self._nav_settle_timer = QTimer(self)
         self._nav_settle_timer.setSingleShot(True)
-        self._nav_settle_timer.setInterval(110)
+        self._nav_settle_timer.setInterval(135)
         self._nav_settle_timer.timeout.connect(self._on_nav_settled)
-
-        self._nav_sync_timer = QTimer(self)
-        self._nav_sync_timer.setSingleShot(True)
-        self._nav_sync_timer.setInterval(55)
-        self._nav_sync_timer.timeout.connect(self._emit_navigated)
 
         # Dedicated settle timer for GM mirror-follow bursts (restores full AA/fog without breaking Mirror mode)
         self._mirror_settle_timer = QTimer(self)
         self._mirror_settle_timer.setSingleShot(True)
-        self._mirror_settle_timer.setInterval(120)
+        self._mirror_settle_timer.setInterval(155)
         self._mirror_settle_timer.timeout.connect(self._on_mirror_nav_settled)
+
+        # Debounce resize sync so window resizing stays smooth
+        self._resize_sync_timer = QTimer(self)
+        self._resize_sync_timer.setSingleShot(True)
+        self._resize_sync_timer.setInterval(50)
+        self._resize_sync_timer.timeout.connect(self._on_resize_settled)
 
         # Press-and-hold timer for quick Map Pings even in Pan mode
         self._ping_hold_timer = QTimer(self)
         self._ping_hold_timer.setSingleShot(True)
         self._ping_hold_timer.setInterval(300)
         self._ping_hold_timer.timeout.connect(self._trigger_hold_ping)
+
+    def _on_resize_settled(self):
+        if getattr(self.main, "ready", False):
+            self.main.sync_player_view(fast=False)
 
     def set_player_tool(self, tool: str):
         self.player_tool = tool if tool in ("pan", "ruler", "ping") else "pan"
@@ -1221,25 +1920,82 @@ class PlayerView(QGraphicsView):
 
     def _begin_fast_nav(self):
         self._mirror_settle_timer.stop()
+        if hasattr(self, "_surround_idle_timer"):
+            try:
+                self._surround_idle_timer.stop()
+            except RuntimeError:
+                pass
+        # Immediately unlock Follow-GM mode ONCE without mutating PlayerFrame or triggering GM repaints mid-drag!
+        if getattr(self.main, "mirror", False) and hasattr(self.main, "detach_mirror_for_player_nav"):
+            self.main.detach_mirror_for_player_nav()
         if not self._is_navigating:
             self._is_navigating = True
+            Zoom.tv_nav = True
             self.setRenderHint(QPainter.Antialiasing, False)
-        self._nav_settle_timer.start()
-        if not self._nav_sync_timer.isActive():
-            self._nav_sync_timer.start()
+            self.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        if not self._proxy_active:
+            self._proxy_active = True
+            self._proxy_pm = None
+            self._proxy_rect = None
+            self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self._nav_settle_timer.start(120)
 
     def _begin_mirror_fast_nav(self):
-        self._nav_sync_timer.stop()
-        self._nav_settle_timer.stop()
+        try:
+            self._nav_settle_timer.stop()
+            if hasattr(self, "_surround_idle_timer"):
+                self._surround_idle_timer.stop()
+        except RuntimeError:
+            return
         if not self._is_navigating:
             self._is_navigating = True
+            Zoom.tv_nav = True
             self.setRenderHint(QPainter.Antialiasing, False)
+            self.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        if not self._proxy_active:
+            self._proxy_active = True
+            self._proxy_pm = None
+            self._proxy_rect = None
+            self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self._mirror_settle_timer.start()
 
-    def _on_mirror_nav_settled(self):
-        if self._is_navigating:
-            self._is_navigating = False
+    def _end_nav_mode(self):
+        """Cleanly exit fast-nav motion-proxy mode and restore full AA + SmartViewportUpdate."""
+        was_nav = self._is_navigating or self._proxy_active
+        self._is_navigating = False
+        Zoom.tv_nav = False
+        if self._proxy_active:
+            self._proxy_active = False
+            self._proxy_pm = None
+            self._proxy_rect = None
+            self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        if was_nav:
             self.setRenderHint(QPainter.Antialiasing, True)
+            self.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            if hasattr(self, "_surround_idle_timer"):
+                try:
+                    self._surround_idle_timer.start(210)
+                except RuntimeError:
+                    pass
+        return was_nav
+
+    def _on_scene_mutated_invalidate(self, _idx=0):
+        self.invalidate_surround_buffer(rebake=True)
+        pw = getattr(self.main, "player_win", None)
+        if pw is not None and hasattr(pw, "view") and hasattr(pw.view, "invalidate_surround_buffer"):
+            pw.view.invalidate_surround_buffer(rebake=True)
+
+    def invalidate_surround_buffer(self, rebake: bool = True):
+        MapView.invalidate_surround_buffer(self, rebake=rebake)
+
+    def _on_surround_idle_bake(self):
+        MapView._on_surround_idle_bake(self)
+
+    def _refresh_surround_buffer(self):
+        MapView._refresh_surround_buffer(self)
+
+    def _on_mirror_nav_settled(self):
+        if self._end_nav_mode():
             Zoom.tv = self.transform().m11()
             self.main.refresh_token_geometry()
             if getattr(self.main, "mirror", False):
@@ -1251,12 +2007,26 @@ class PlayerView(QGraphicsView):
         self.main.player_navigated()
 
     def _on_nav_settled(self):
-        self._is_navigating = False
-        self.setRenderHint(QPainter.Antialiasing, True)
+        self._end_nav_mode()
+        self._last_synced_rect = None
         Zoom.tv = self.transform().m11()
         self.main.refresh_token_geometry()
         self.main.player_navigated()
         self.viewport().update()
+
+    def _refresh_nav_proxy(self):
+        MapView._refresh_nav_proxy(self)
+
+    def paintEvent(self, event):
+        prev_pv = Zoom.painting_player_view
+        Zoom.painting_player_view = True
+        try:
+            if MapView._paint_nav_proxy(self):
+                return
+            RoadItem.begin_view_paint(self)
+            super().paintEvent(event)
+        finally:
+            Zoom.painting_player_view = prev_pv
 
     def _trigger_hold_ping(self):
         if self._hold_scene_pt is not None and self._pan is not None:
@@ -1298,9 +2068,22 @@ class PlayerView(QGraphicsView):
         vp = self.viewport()
         if vp.width() <= 0 or vp.height() <= 0 or rect.width() <= 0 or rect.height() <= 0:
             return
-        if fast:
-            self._begin_mirror_fast_nav()
         s = max(ZOOM_MIN, min(ZOOM_MAX, min(vp.width() / rect.width(), vp.height() / rect.height())))
+        was_nav = False
+        if fast:
+            last = self._last_synced_rect
+            if last is not None:
+                c0, c1 = last.center(), rect.center()
+                if (abs(c0.x() - c1.x()) * s < 0.35 and abs(c0.y() - c1.y()) * s < 0.35
+                        and abs(last.width() - rect.width()) < 1e-4 * max(1.0, rect.width())):
+                    return
+            self._begin_mirror_fast_nav()
+        else:
+            # Immediately exit mirror-nav proxy mode on settled sync so we never double-settle 5 ms later!
+            self._mirror_settle_timer.stop()
+            was_nav = self._end_nav_mode()
+
+        self._last_synced_rect = QRectF(rect)
         cur_s = self.transform().m11()
         if abs(s - cur_s) > 1e-4 * max(1.0, cur_s):
             old_anchor = self.transformationAnchor()
@@ -1311,8 +2094,11 @@ class PlayerView(QGraphicsView):
         new_z = self.transform().m11()
         old_z = Zoom.tv
         Zoom.tv = new_z
-        if not fast and (old_z <= 0.0 or abs(new_z - old_z) / max(old_z, 1e-6) > 0.03):
-            self.main.refresh_token_geometry()
+        if not fast:
+            if old_z <= 0.0 or abs(new_z - old_z) / max(old_z, 1e-6) > 0.03:
+                self.main.refresh_token_geometry()
+            if was_nav:
+                self.viewport().update()
 
     def zoom_by(self, factor, center=False, vp_pos=None):
         cur = self.transform().m11()
@@ -1423,6 +2209,8 @@ class PlayerView(QGraphicsView):
             self._pan = None
             cur = Qt.OpenHandCursor if self.player_tool == "pan" else Qt.CrossCursor
             self.viewport().setCursor(cur)
+            if self._is_navigating:
+                self._nav_settle_timer.start(45)
 
     def leaveEvent(self, e):
         self._ping_hold_timer.stop()
@@ -1433,4 +2221,8 @@ class PlayerView(QGraphicsView):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.main.sync_player_view()
+        self._last_synced_rect = None
+        if hasattr(self, "_resize_sync_timer"):
+            self._resize_sync_timer.start()
+        else:
+            self.main.sync_player_view()

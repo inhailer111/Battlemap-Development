@@ -71,43 +71,43 @@ JOB_START_ZONE_SPECS = {
     "Paramedic / Nurse": (
         ("hospital", "clinic", "pharmacy", "medbay"),
         ("clinic", "Hospital", "medical", 65.0, 40.0),
-        "#ef4444",
+        "#fb7185",
         False,
     ),
     "Firefighter": (
         ("fire stn", "fire_station", "firehouse", "fire"),
         ("fire_station", "Fire Stn", "commercial", 60.0, 40.0),
-        "#f97316",
+        "#fb923c",
         False,
     ),
     "Patrol Police Officer": (
         ("police hq", "police", "precinct", "gun shop"),
         ("police", "Police HQ", "police", 60.0, 40.0),
-        "#3b82f6",
+        "#60a5fa",
         False,
     ),
     "Military Veteran": (
         ("veterans hall", "bunker", "gun shop", "hall"),
         ("hall", "Veterans Hall", "commercial", 55.0, 35.0),
-        "#16a34a",
+        "#4ade80",
         False,
     ),
     "Security Guard": (
         ("mall", "supermarket", "market", "security"),
         ("market", "Mall", "commercial", 65.0, 45.0),
-        "#6366f1",
+        "#818cf8",
         False,
     ),
     "Janitor / Custodian": (
         ("sanitation", "custodial", "maintenance", "school"),
         ("warehouse", "Sanitation Bay", "industrial", 55.0, 35.0),
-        "#14b8a6",
+        "#2dd4bf",
         False,
     ),
     "Construction Worker": (
         ("construction", "hardware", "workshop", "job site"),
         ("hardware", "Construction", "hardware", 60.0, 35.0),
-        "#eab308",
+        "#facc15",
         False,
     ),
     "Auto Mechanic": (
@@ -119,19 +119,19 @@ JOB_START_ZONE_SPECS = {
     "Delivery Driver / Courier": (
         ("sorting hub", "sorting", "depot", "delivery"),
         ("depot", "Sorting Hub", "industrial", 60.0, 35.0),
-        "#a855f7",
+        "#c084fc",
         False,
     ),
     "Warehouse Worker / Logistics": (
         ("cold storage", "warehouse", "logistics", "depot"),
         ("warehouse", "Cold Storage", "industrial", 65.0, 40.0),
-        "#64748b",
+        "#22d3ee",
         False,
     ),
     "Park Ranger / Hunter": (
         ("ranger outpost", "ranger", "cabin", "cottage"),
         ("cottage", "Ranger Outpost", "residential", 45.0, 30.0),
-        "#22c55e",
+        "#a3e635",
         True,
     ),
 }
@@ -1241,12 +1241,14 @@ class ContagionGMDock(QDockWidget):
             if isinstance(it, BuildingItem) and (getattr(it, "floor", "1F") or "1F") == flr
         ]
         used_bld_ids = set()
+        used_centers = []
         new_items = []
         extra_rects = []
         job_to_building = {}
         summary_rows = []
+        min_spread_u = 155.0 * UNITS_PER_FT
 
-        for tgt in targets:
+        for job_idx, tgt in enumerate(targets, 1):
             jobj = tgt["job_obj"]
             jname = str(jobj.get("name") or "Survivor")
             tok = tgt["token"]
@@ -1275,6 +1277,10 @@ class ContagionGMDock(QDockWidget):
                             score = max(score, 100 - rank * 10)
                         elif kw in blbl or kw in bknd or kw == bzn:
                             score = max(score, 70 - rank * 10)
+                    if score > 0 and used_centers:
+                        c_pt = b.sceneBoundingRect().center()
+                        if any(math.hypot(c_pt.x() - ux, c_pt.y() - uy) < min_spread_u for ux, uy in used_centers):
+                            score -= 28
                     if score > best_score:
                         best_score = score
                         matched_b = b
@@ -1297,15 +1303,15 @@ class ContagionGMDock(QDockWidget):
 
             used_bld_ids.add(id(matched_b))
             job_to_building[jname] = matched_b
-            bc = matched_b.sceneBoundingRect().center()
+            br = matched_b.sceneBoundingRect()
+            bc = br.center()
+            used_centers.append((bc.x(), bc.y()))
             b_name = matched_b.label or matched_b.kind
             short_job = jname.split("/")[0].strip()
 
-            # Apply GM-only glowing roof highlight + job badge on the building itself (only in Starting Town)
-            matched_b.prepareGeometryChange()
-            matched_b.start_zone_job = f"{tok.name} ({short_job})" if tok is not None else short_job
+            # Apply GM-only glowing roof highlight + numbered job tag on the building itself (only in Starting Town)
             matched_b.start_zone_color = pin_col
-            matched_b._refresh_geom_cache()
+            matched_b.start_zone_job = f"{job_idx} · {tok.name} ({short_job})" if tok is not None else f"{job_idx} · {short_job}"
             matched_b.setZValue(3.5)
             matched_b.update()
 
@@ -1342,7 +1348,7 @@ class ContagionGMDock(QDockWidget):
                 visible_to_players=visible_to_players,
                 floor=flr,
             )
-            pin.setPos(bc)
+            pin.setPos(QPointF(br.right() - 10.0, br.top() + 10.0))
             new_items.append(pin)
             summary_rows.append(f"<b>{_html.escape(pin_title)}</b> &rarr; {_html.escape(b_name)} <i>({placed_tag})</i>")
 

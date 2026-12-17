@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 from core.clock_dice import CONTAGION_WEAPON_CLASSES
 from core.config import CELL, UNITS_PER_FT, Floors, STATUS_COLORS, TERRAIN
 from core.math_utils import Snap
+from core.theme import ACTIVE_THEME, DEFAULT_THEME, sanitize_theme
 from map_canvas.canvas_items import (
     BuildingItem, DoorWallItem, FenceItem, HazardItem, PinItem, PropItem,
     RoadItem, StrokeItem, TerrainItem, TokenItem,
@@ -24,6 +25,7 @@ from map_canvas.world_assets import Atlas
 
 _VISION_SERIAL_CACHE = {"key": None, "data": None}
 _RULESET_REF_CACHE = {"key": None, "data": None}
+_STATIC_MAP_CACHE = {"key": None, "qrect": None, "data": None}
 
 
 def get_gm_live_camera_rect(main_window):
@@ -83,22 +85,20 @@ def compute_state_fingerprint(main_window) -> tuple:
     dyn_sig = []
     flr = Floors.active
     for it in list(TokenItem._instances):
-        if it.scene() is not scene or (getattr(it, "floor", "1F") or "1F") != flr:
+        try:
+            if it.scene() is not scene or (getattr(it, "floor", "1F") or "1F") != flr:
+                continue
+            p = it.pos()
+        except RuntimeError:
+            TokenItem._instances.discard(it)
             continue
-        p = it.pos()
         sh = _resolve_profile_sheet(it.profile, getattr(it, "ruleset", "")) or None
         sh_sig = None
         if it.player and sh is not None:
-            sh_sig = (
-                sh.get("hp_cur"), sh.get("wound_state"), sh.get("infection"),
-                sh.get("exhaustion"), sh.get("stress"), tuple(sh.get("ailments") or ()),
-                sh.get("job"), sh.get("primary_weapon"), sh.get("primary_class"), sh.get("primary_mod"),
-                sh.get("sidearm_weapon"), sh.get("sidearm_class"), sh.get("sidearm_mod"),
-                sh.get("armor"), tuple((sh.get("stats") or {}).items()),
-                tuple((sh.get("ammo") or {}).items()),
-                len((sh.get("grid") or {}).get("items") or ()),
-                len((sh.get("backpack") or {}).get("items") or ()),
-            )
+            try:
+                sh_sig = json.dumps(sh, sort_keys=True, default=str)
+            except Exception:
+                sh_sig = str(sh)
         dyn_sig.append((
             id(it), round(p.x(), 1), round(p.y(), 1),
             round(float(getattr(it, "facing", 0.0) or 0.0), 1),
@@ -131,12 +131,15 @@ def compute_state_fingerprint(main_window) -> tuple:
     chalk_sig = (len(Chalk.strokes), len(Chalk.strokes[-1].get("pts", [])) if Chalk.strokes else 0)
     rolls_sig = (len(main_window.roll_history), main_window.roll_history[-1] if main_window.roll_history else "")
 
+    active_theme = ACTIVE_THEME if ACTIVE_THEME.get("sync_players", True) else DEFAULT_THEME
+    theme_sig = tuple(active_theme.get(k, "") for k in ("bg_dark", "surface", "card", "input_bg", "border", "accent", "accent_secondary", "text", "text_muted", "danger"))
+
     return (
         cam_sig, flr, bool(main_window.view.dark), Snap.grid_type, Snap.diag_rule, Snap.unit,
         Vision.version, bool(Vision.night), bool(Vision.fog_on), int(Vision.fog_alpha), bool(Vision.remember),
         Elevation.version, undo_idx, item_cnt, tuple(dyn_sig), iso_sig, clock_sig, turn_sig,
         ruler_sig, tpl_sig, ptr_sig, chalk_sig, rolls_sig, hash(main_window.player_notes or ""),
-        getattr(main_window.ruleset_manager, "active_ruleset_name", ""),
+        getattr(main_window.ruleset_manager, "active_ruleset_name", ""), theme_sig,
     )
 
 
@@ -289,6 +292,15 @@ def _extract_token_sheet(tok: TokenItem) -> Dict[str, Any]:
     elif isinstance(sheet.get("stats"), dict):
         for sk, sv in sheet["stats"].items():
             stats.append({"label": str(sk), "val": str(sv)})
+    elif isinstance(sheet.get("stats"), list):
+        for item in sheet["stats"]:
+            if isinstance(item, dict):
+                lbl = item.get("label") or item.get("name") or item.get("stat")
+                val = item.get("val", item.get("value", item.get("score", "")))
+                if lbl is not None:
+                    stats.append({"label": str(lbl), "val": str(val)})
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                stats.append({"label": str(item[0]), "val": str(item[1])})
     elif isinstance(sheet.get("attributes"), dict):
         for sk, sv in sheet["attributes"].items():
             stats.append({"label": str(sk), "val": str(sv)})
@@ -373,9 +385,92 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
 
     qrect = None
     if cam_r is not None:
-        pad = max(1200.0, max(cam_r.width(), cam_r.height()) * 1.1)
+        pad = max(1400.0, max(cam_r.width(), cam_r.height()) * 1.15)
         qrect = cam_r.adjusted(-pad, -pad, pad, pad)
-    scene_items = scene.items(qrect) if qrect is not None else scene.items()
+
+    undo_idx = main_window.undo.index() if hasattr(main_window, "undo") else 0
+    chunk_cnt = len(getattr(Atlas.current, "done", ())) if Atlas.current is not None else 0
+    skip_props = bool(cam_r is not None and max(cam_r.width(), cam_r.height()) > 6500.0)
+    static_key = (id(scene), id(Atlas.current), active_floor, undo_idx, chunk_cnt, fog_on, Vision.version if fog_on else 0, skip_props)
+    cached_q = _STATIC_MAP_CACHE["qrect"]
+    static_hit = (
+        _STATIC_MAP_CACHE["key"] == static_key
+        and _STATIC_MAP_CACHE["data"] is not None
+        and (cam_r is None or (cached_q is not None and cached_q.contains(cam_r)))
+    )
+
+    if static_hit:
+        terrains, roads, buildings, fences, props, strokes, world_bg, world_rivers = _STATIC_MAP_CACHE["data"]
+        # Only gather fast dynamic items (tokens, doors, hazards, pins) on cache hit!
+        for it in list(TokenItem._instances):
+            try:
+                if it.scene() is not scene or (getattr(it, "floor", "1F") or "1F") != active_floor:
+                    continue
+            except RuntimeError:
+                TokenItem._instances.discard(it)
+                continue
+            if fog_on and not it.player and not Vision.visible.contains(it.center()):
+                continue
+            prof = it.profile if isinstance(it.profile, dict) else {}
+            tokens.append({
+                "id": str(id(it)),
+                "name": it.name,
+                "initials": it.initials,
+                "color": it.color.name(),
+                "x": round(it.pos().x(), 1),
+                "y": round(it.pos().y(), 1),
+                "size": it.size,
+                "player": bool(it.player),
+                "statuses": list(it.statuses),
+                "light_ft": int(getattr(it, "light_ft", 0) or 0),
+                "light_cone": int(getattr(it, "light_cone", 360) or 360),
+                "facing": round(float(getattr(it, "facing", 0.0) or 0.0), 1),
+                "altitude_ft": round(float(getattr(it, "altitude_ft", 0.0) or 0.0), 1),
+                "hp_cur": prof.get("hp_cur"),
+                "hp_max": prof.get("hp_max"),
+            })
+            if it.player:
+                sheets.append(_extract_token_sheet(it))
+        dyn_items = scene.items(qrect) if qrect is not None else scene.items()
+        for it in dyn_items:
+            if (getattr(it, "floor", "1F") or "1F") != active_floor:
+                continue
+            if isinstance(it, DoorWallItem):
+                if fog_on and hidden_in_fog(it):
+                    continue
+                pos = it.pos()
+                doors.append({
+                    "id": str(id(it)),
+                    "kind": getattr(it, "kind", "door"),
+                    "is_door": bool(getattr(it, "is_door", False)),
+                    "is_open": bool(getattr(it, "is_open", False)),
+                    "interactive": bool(getattr(it, "interactive", False)),
+                    "hp_cur": int(getattr(it, "hp_cur", 0) or 0),
+                    "hp_max": int(getattr(it, "hp_max", 0) or 0),
+                    "pts": [[round(p.x() + pos.x(), 1), round(p.y() + pos.y(), 1)] for p in it.pts],
+                })
+            elif isinstance(it, HazardItem):
+                if fog_on and not Vision.show.intersects(it.sceneBoundingRect()):
+                    continue
+                hazards.append({
+                    "kind": getattr(it, "kind", "fire"),
+                    "label": getattr(it, "label", ""),
+                    "x": round(it.pos().x(), 1),
+                    "y": round(it.pos().y(), 1),
+                    "size": round(it.size_sq * CELL, 1),
+                })
+            elif isinstance(it, PinItem):
+                if not getattr(it, "visible_to_players", False):
+                    continue
+                pins.append({
+                    "title": getattr(it, "title", "Pin"),
+                    "color": it.color.name() if hasattr(it, "color") else "#38bdf8",
+                    "x": round(it.pos().x(), 1),
+                    "y": round(it.pos().y(), 1),
+                })
+        scene_items = ()
+    else:
+        scene_items = scene.items(qrect) if qrect is not None else scene.items()
 
     for it in scene_items:
         flr = getattr(it, "floor", "1F") or "1F"
@@ -442,8 +537,11 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
             })
         elif isinstance(it, RoadItem):
             pos = it.pos()
+            rw = getattr(it, "width", None)
+            if rw is None:
+                rw = getattr(it, "width_ft", 20.0)
             roads.append({
-                "width": round(float(getattr(it, "width_ft", 20.0)) * UNITS_PER_FT, 1),
+                "width": round(float(rw or 20.0) * UNITS_PER_FT, 1),
                 "style": getattr(it, "style", "Paved"),
                 "pts": [[round(p.x() + pos.x(), 1), round(p.y() + pos.y(), 1)] for p in it.pts],
             })
@@ -466,7 +564,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
                 "pts": [[round(p.x() + pos.x(), 1), round(p.y() + pos.y(), 1)] for p in it.pts],
             })
         elif isinstance(it, PropItem):
-            if fog_on and hidden_in_fog(it):
+            if skip_props or (fog_on and hidden_in_fog(it)):
                 continue
             props.append({
                 "kind": getattr(it, "kind", "prop"),
@@ -506,33 +604,37 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
                 "pts": [[round(p.x() + pos.x(), 1), round(p.y() + pos.y(), 1)] for p in it.pts],
             })
 
-    # Procedural world biome backdrop & rivers near the camera rect
-    world_bg = None
-    world_rivers = []
-    w_obj = Atlas.current
-    if w_obj is not None and cam_r is not None:
-        cx_ft = cam_r.center().x() / UNITS_PER_FT
-        cy_ft = cam_r.center().y() / UNITS_PER_FT
-        try:
-            bname = w_obj.biome_at(cx_ft, cy_ft) if hasattr(w_obj, "biome_at") else "Grass"
-            world_bg = TERRAIN.get(bname, "#384c34") if str(bname) != "Water" else "#244d75"
-        except Exception:
-            world_bg = "#384c34"
-        fx0 = (cam_r.left() - 800.0) / UNITS_PER_FT
-        fy0 = (cam_r.top() - 800.0) / UNITS_PER_FT
-        fx1 = (cam_r.right() + 800.0) / UNITS_PER_FT
-        fy1 = (cam_r.bottom() + 800.0) / UNITS_PER_FT
-        for rv in (getattr(w_obj, "rivers", None) or []):
-            bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
-            if bbox is not None and (bbox[2] < fx0 or bbox[0] > fx1 or bbox[3] < fy0 or bbox[1] > fy1):
-                continue
-            pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
-            if pts and len(pts) >= 2:
-                rw = float((rv.get("width", 16.0) if isinstance(rv, dict) else getattr(rv, "width", 16.0)) or 16.0)
-                world_rivers.append({
-                    "width": round(rw * UNITS_PER_FT, 1),
-                    "pts": [[round(px * UNITS_PER_FT, 1), round(py * UNITS_PER_FT, 1)] for px, py in pts],
-                })
+    # Procedural world biome backdrop & rivers near the camera rect (reused from static cache on cache hit!)
+    if not static_hit:
+        world_bg = None
+        world_rivers = []
+        w_obj = Atlas.current
+        if w_obj is not None and cam_r is not None:
+            cx_ft = cam_r.center().x() / UNITS_PER_FT
+            cy_ft = cam_r.center().y() / UNITS_PER_FT
+            try:
+                bname = w_obj.biome_at(cx_ft, cy_ft) if hasattr(w_obj, "biome_at") else "Grass"
+                world_bg = TERRAIN.get(bname, "#384c34") if str(bname) != "Water" else "#244d75"
+            except Exception:
+                world_bg = "#384c34"
+            fx0 = (cam_r.left() - 800.0) / UNITS_PER_FT
+            fy0 = (cam_r.top() - 800.0) / UNITS_PER_FT
+            fx1 = (cam_r.right() + 800.0) / UNITS_PER_FT
+            fy1 = (cam_r.bottom() + 800.0) / UNITS_PER_FT
+            for rv in (getattr(w_obj, "rivers", None) or []):
+                bbox = rv.get("bbox") if isinstance(rv, dict) else getattr(rv, "bbox", None)
+                if bbox is not None and (bbox[2] < fx0 or bbox[0] > fx1 or bbox[3] < fy0 or bbox[1] > fy1):
+                    continue
+                pts = rv.get("pts") if isinstance(rv, dict) else getattr(rv, "pts", None)
+                if pts and len(pts) >= 2:
+                    rw = float((rv.get("width", 16.0) if isinstance(rv, dict) else getattr(rv, "width", 16.0)) or 16.0)
+                    world_rivers.append({
+                        "width": round(rw * UNITS_PER_FT, 1),
+                        "pts": [[round(px * UNITS_PER_FT, 1), round(py * UNITS_PER_FT, 1)] for px, py in pts],
+                    })
+        _STATIC_MAP_CACHE["key"] = static_key
+        _STATIC_MAP_CACHE["qrect"] = qrect
+        _STATIC_MAP_CACHE["data"] = (terrains, roads, buildings, fences, props, strokes, world_bg, world_rivers)
 
     # Fog of war & dynamic light glows (cached per Vision.version so panning doesn't re-round polygons!)
     vis_key = (Vision.version, bool(Vision.remember), len(Vision.explored_polys), len(Vision.light_glows))
@@ -643,6 +745,7 @@ def build_player_state_snapshot(main_window) -> Dict[str, Any]:
             "turn": turn_text,
             "ruleset": ruleset_ref["name"],
             "status_colors": dict(STATUS_COLORS),
+            "theme": sanitize_theme(ACTIVE_THEME if ACTIVE_THEME.get("sync_players", True) else DEFAULT_THEME),
         },
         "camera": camera,
         "gm_camera": gm_camera,

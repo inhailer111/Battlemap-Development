@@ -10,8 +10,26 @@
   <!-- Password Gate Modal -->
   <div id="auth-overlay" class="auth-overlay">
     <div class="auth-card">
-      <h1>InfinityGrid Tabletop</h1>
-      <p class="subtitle">Join the GM's live session</p>
+      <div class="auth-brand">
+        <div class="auth-emblem" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="44" height="44">
+            <defs>
+              <linearGradient id="igGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1e3a8a"/>
+                <stop offset="100%" stop-color="#0b1120"/>
+              </linearGradient>
+            </defs>
+            <rect x="4" y="4" width="56" height="56" rx="13" fill="url(#igGrad)" stroke="#38bdf8" stroke-width="2.5"/>
+            <path d="M22 12v40M32 12v40M42 12v40M12 22h40M12 32h40M12 42h40" stroke="rgba(148,163,184,0.28)" stroke-width="1.2"/>
+            <polygon points="32,12 37,27 52,32 37,37 32,52 27,37 12,32 27,27" fill="#f59e0b" stroke="#fef08a" stroke-width="1.5"/>
+            <circle cx="32" cy="32" r="5.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.6"/>
+          </svg>
+        </div>
+        <div>
+          <h1>InfinityGrid Tabletop</h1>
+          <p class="subtitle">Join the GM's live session</p>
+        </div>
+      </div>
       <label class="field">
         <span>Your Player Name</span>
         <input id="inp-name" type="text" placeholder="e.g. Elena" maxlength="28" autocomplete="nickname" />
@@ -29,18 +47,27 @@
   <div id="app" class="app hidden">
     <canvas id="map-canvas"></canvas>
 
-    <!-- Floating Top HUD -->
-    <header class="hud">
+    <!-- 3-Island Floating HUD (matches Desktop F10 Player Screen — zero wrap clutter!) -->
+    <div class="hud-island hud-tl">
+      <span id="hud-status" class="pill pill-ok">● Live</span>
+      <span id="hud-clock" class="pill pill-clock">Day 1</span>
+      <span id="hud-floor" class="pill pill-warn hidden">Floor: 1F</span>
+      <span id="hud-iso" class="pill pill-iso hidden">Iso 2.5D</span>
+      <span id="hud-turn" class="pill pill-turn hidden"></span>
+    </div>
+
+    <div id="turn-spotlight" class="turn-spotlight hidden"></div>
+
+    <div class="hud-island hud-tr">
+      <button id="btn-go-gm" class="hud-btn" title="Quickly pan &amp; zoom to the GM's current screen location (G)">Go to GM</button>
+      <button id="btn-follow" class="hud-btn active" title="Continuously follow the GM's camera in real time (F)">Follow GM</button>
+      <span class="hud-sep"></span>
+      <button id="btn-create-char" class="hud-btn hud-btn-accent" title="Create a new character and submit to the GM">+ Character</button>
+      <button id="btn-drawer" class="hud-btn">Sheet ◀</button>
+    </div>
+
+    <div class="hud-island hud-bottom">
       <div class="hud-group">
-        <span id="hud-status" class="pill pill-ok">● Live</span>
-        <span id="hud-clock" class="pill">Day 1</span>
-        <span id="hud-floor" class="pill pill-warn hidden">Floor: 1F</span>
-        <span id="hud-iso" class="pill pill-iso hidden">Iso 2.5D</span>
-        <span id="hud-turn" class="pill pill-turn hidden"></span>
-      </div>
-      <div class="hud-group">
-        <button id="btn-go-gm" class="hud-btn" title="Quickly pan &amp; zoom to the GM's current screen location (G)">Go to GM</button>
-        <button id="btn-follow" class="hud-btn active" title="Continuously follow the GM's camera in real time (F)">Follow GM</button>
         <button id="tool-pan" class="hud-btn active">Pan</button>
         <button id="tool-ruler" class="hud-btn" title="Measure distance locally">Ruler</button>
         <button id="tool-ping" class="hud-btn">Ping</button>
@@ -48,6 +75,7 @@
         <button id="tool-door" class="hud-btn hidden" title="Click doors/windows to open/close">Doors</button>
         <button id="tool-chalk" class="hud-btn hidden" title="Draw temporary shared chalk">Chalk</button>
       </div>
+      <span class="hud-sep"></span>
       <div class="hud-group" id="dice-bar">
         <button class="hud-btn dice-btn" data-die="1d20">d20</button>
         <button class="hud-btn dice-btn" data-die="1d12">d12</button>
@@ -55,10 +83,8 @@
         <button class="hud-btn dice-btn" data-die="1d8">d8</button>
         <button class="hud-btn dice-btn" data-die="1d6">d6</button>
         <button class="hud-btn dice-btn" data-die="1d4">d4</button>
-        <button id="btn-create-char" class="hud-btn hud-btn-accent" title="Create a new character and submit to the GM">+ Character</button>
-        <button id="btn-drawer" class="hud-btn">Sheet &amp; Feed ◀</button>
       </div>
-    </header>
+    </div>
 
     <!-- Floating Toast -->
     <div id="toast" class="toast hidden"></div>

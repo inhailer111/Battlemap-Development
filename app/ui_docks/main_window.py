@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
     QFrame, QGraphicsItem, QGraphicsScene, QGridLayout, QHBoxLayout,
     QInputDialog, QLabel, QListWidgetItem, QMainWindow, QMessageBox,
-    QSizePolicy, QSpinBox, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QTabBar, QTabWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 from core.config import (
     UNITS_PER_FT, CELL, HALF, LIGHT_PEN, DARK_PEN,
@@ -94,6 +95,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.statusBar().addPermanentWidget(self.scale_pill)
         self.statusBar().addPermanentWidget(self.coord_pill)
 
+        self.setTabPosition(Qt.RightDockWidgetArea, QTabWidget.North)
         self.build_menus()
         self.build_dock()
         self.build_player_dock()
@@ -116,7 +118,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         for tab_bar in self.findChildren(QTabBar):
             tab_bar.setElideMode(Qt.ElideNone)
             tab_bar.setExpanding(False)
-        self.resizeDocks([self.tool_dock, self.player_dock], [244, 345], Qt.Horizontal)
+        self.resizeDocks([self.tool_dock, self.player_dock], [256, 352], Qt.Horizontal)
         self.refresh_prefab_list()
         self.set_tool("select")
 
@@ -126,6 +128,101 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.view.refresh_level()
         self.setup_vision()
         self.apply_active_ruleset_mechanics(apply_vision=False, reset_clock=False)
+        self._build_welcome_overlay()
+        self.scene.changed.connect(self._update_welcome_overlay)
+        self._update_welcome_overlay()
+
+    def _build_welcome_overlay(self):
+        """Subtle centered Quick-Launch card shown only when the GM canvas is completely empty."""
+        self._welcome_dismissed = False
+        card = QFrame(self.view.viewport())
+        card.setObjectName("WelcomeCard")
+        card.setStyleSheet(
+            "QFrame#WelcomeCard {"
+            "  background: rgba(17, 23, 36, 232);"
+            "  border: 1px solid rgba(56, 189, 248, 85);"
+            "  border-radius: 14px;"
+            "}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(26, 22, 26, 20)
+        lay.setSpacing(10)
+
+        title = QLabel("InfinityGrid Tabletop")
+        title.setAlignment(Qt.AlignCenter)
+        title.setStyleSheet("color:#f8fafc; font-size:18px; font-weight:800; background:transparent;")
+        lay.addWidget(title)
+
+        sub = QLabel("Generate a world, roll a dungeon, or load a saved campaign map to begin.")
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color:#94a3b8; font-size:12px; background:transparent; margin-bottom:4px;")
+        lay.addWidget(sub)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        for lbl, slot, var in (
+            ("Generate World", self.generate_state, "primary"),
+            ("Generate Dungeon", self.generate_dungeon_map, None),
+            ("Open Map...", self.open_file, None),
+        ):
+            b = QPushButton(lbl)
+            if var:
+                b.setProperty("variant", var)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumHeight(34)
+            b.clicked.connect(lambda _=False, sl=slot: sl())
+            btn_row.addWidget(b)
+        lay.addLayout(btn_row)
+
+        b_dis = QPushButton("Start with blank grid")
+        b_dis.setCursor(Qt.PointingHandCursor)
+        b_dis.setStyleSheet(
+            "QPushButton { background:transparent; border:none; color:#64748b; font-size:11px; padding:2px; }"
+            "QPushButton:hover { color:#cbd5e1; }"
+        )
+        b_dis.clicked.connect(self._dismiss_welcome_overlay)
+        lay.addWidget(b_dis, 0, Qt.AlignCenter)
+
+        card.setFixedWidth(495)
+        card.adjustSize()
+        self.welcome_card = card
+        self._position_welcome_card()
+
+    def _dismiss_welcome_overlay(self):
+        self._welcome_dismissed = True
+        if hasattr(self, "welcome_card"):
+            self.welcome_card.hide()
+
+    def _position_welcome_card(self):
+        card = getattr(self, "welcome_card", None)
+        if card is None:
+            return
+        vp = self.view.viewport()
+        if vp.width() <= 0 or vp.height() <= 0:
+            return
+        card.adjustSize()
+        cw, ch = card.width(), card.height()
+        card.move(max(12, (vp.width() - cw) // 2), max(12, (vp.height() - ch) // 2))
+
+    def _update_welcome_overlay(self, *_):
+        if getattr(self, "_batch_adding", False):
+            return
+        card = getattr(self, "welcome_card", None)
+        if card is None:
+            return
+        if getattr(self, "_welcome_dismissed", False) or Atlas.current is not None:
+            if card.isVisible():
+                card.hide()
+            return
+        has_items = any(it is not self.frame for it in self.scene.items())
+        if has_items:
+            if card.isVisible():
+                card.hide()
+        else:
+            self._position_welcome_card()
+            card.show()
+            card.raise_()
 
     def act(self, menu, text, slot, shortcut=None, checkable=False, checked=False):
         a = QAction(text, self)
@@ -248,6 +345,17 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
 
         sm = mb.addMenu("&Settings")
         self.act(sm, "Ruleset Selection...", self.open_ruleset_settings)
+        self.act(sm, "Customize Theme Colors...", self.open_theme_customizer)
+        sm.addSeparator()
+        self.act(sm, "Pen Display / XP-Pen Artist 13.3 Pro...", self.open_tablet_setup)
+        self.compact_pen_action = self.act(
+            sm,
+            '13.3" Compact Pen Display Mode',
+            self.set_compact_pen_display_mode,
+            "Ctrl+Shift+P",
+            True,
+            False,
+        )
 
         pm = mb.addMenu("&Player")
         self.act(pm, "Open Player Screen", self.open_player_screen, "F10")
@@ -326,7 +434,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             ("world", "World", "Generate World / Region (Ctrl+Shift+G)", self.generate_state),
             ("dungeon", "Dungeon", "Generate Dungeon (Ctrl+Shift+D)", self.generate_dungeon_map),
             ("roster", "Characters", "DM Character Roster & Library (Ctrl+Shift+C)", self.open_character_roster),
-            ("tv", "Player TV", "Open Player Screen (F10)", self.open_player_screen),
+            ("tv", "Player TV", "Open Local Player Screen (F10)", self.open_player_screen),
+            ("web", "Host Web", "Host Multi-Client Web Server (LAN / Port-Forward / Relay)", self.open_multiclient_host),
         ):
             qa = QAction(make_icon(key), label, self)
             qa.setToolTip(tip)
@@ -339,7 +448,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         tb.addWidget(scale_lbl)
         self.scale_combo = QComboBox()
         self.scale_combo.addItems([f"1 sq = {name}" for name, _ in LEVELS])
-        self.scale_combo.setFixedWidth(104)
+        self.scale_combo.setFixedWidth(124)
         self.scale_combo.activated.connect(self.jump_to_level)
         tb.addWidget(self.scale_combo)
 
@@ -350,7 +459,7 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.floor_combo = QComboBox()
         self.floor_combo.addItems(list(FLOOR_ORDER))
         self.floor_combo.setCurrentText(Floors.active)
-        self.floor_combo.setFixedWidth(58)
+        self.floor_combo.setFixedWidth(76)
         self.floor_combo.setToolTip("Switch vertical elevation layer (B1 / 1F / 2F / 3F / Roof)")
         self.floor_combo.currentTextChanged.connect(self.set_active_floor)
         tb.addWidget(self.floor_combo)
@@ -377,12 +486,32 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
 
+        self.ruleset_pill_btn = QPushButton("Ruleset")
+        self.ruleset_pill_btn.setObjectName("RulesetPill")
+        self.ruleset_pill_btn.setCursor(Qt.PointingHandCursor)
+        self.ruleset_pill_btn.setToolTip("Active TTRPG Ruleset — click to switch system")
+        self.ruleset_pill_btn.clicked.connect(self.open_ruleset_settings)
+        tb.addWidget(self.ruleset_pill_btn)
+
+        self.act_theme = QAction(make_icon("palette"), "Theme", self)
+        self.act_theme.setToolTip("Customize UI Theme Colors (GM, F10 & Web Player)")
+        self.act_theme.triggered.connect(self.open_theme_customizer)
+        tb.addAction(self.act_theme)
+        _btn_thm = tb.widgetForAction(self.act_theme)
+        if _btn_thm is not None:
+            _btn_thm.setObjectName("PanelToggle")
+            _btn_thm.setCursor(Qt.PointingHandCursor)
+
         self.act_toggle_options = QAction(make_icon("sliders"), "Options", self)
         self.act_toggle_options.setCheckable(True)
         self.act_toggle_options.setChecked(True)
         self.act_toggle_options.setToolTip("Show / hide left Tool Options panel")
         self.act_toggle_options.triggered.connect(self.toggle_tool_options_dock)
         tb.addAction(self.act_toggle_options)
+        _btn_opt = tb.widgetForAction(self.act_toggle_options)
+        if _btn_opt is not None:
+            _btn_opt.setObjectName("PanelToggle")
+            _btn_opt.setCursor(Qt.PointingHandCursor)
 
         self.act_toggle_panels = QAction(make_icon("panels"), "GM Panels", self)
         self.act_toggle_panels.setCheckable(True)
@@ -390,6 +519,103 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.act_toggle_panels.setToolTip("Show / hide right GM panels for maximum map space")
         self.act_toggle_panels.triggered.connect(self.toggle_gm_panels)
         tb.addAction(self.act_toggle_panels)
+        _btn_pan = tb.widgetForAction(self.act_toggle_panels)
+        if _btn_pan is not None:
+            _btn_pan.setObjectName("PanelToggle")
+            _btn_pan.setCursor(Qt.PointingHandCursor)
+
+    def open_theme_customizer(self):
+        from ui_docks.theme_dialog import ThemeCustomizerDialog
+        dlg = ThemeCustomizerDialog(self, parent=self)
+        dlg.exec()
+
+    def open_tablet_setup(self):
+        from ui_docks.tablet_dialog import TabletSetupDialog
+        dlg = TabletSetupDialog(self, parent=self)
+        dlg.exec()
+
+    def move_to_pen_display(self, screen, maximize: bool = True):
+        """Move the GM window cleanly onto the chosen Pen Display (e.g. XP-Pen Artist 13.3 Pro)."""
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        was_max = self.isMaximized()
+        if was_max:
+            self.showNormal()
+        wh = self.windowHandle()
+        if wh is not None and hasattr(wh, "setScreen"):
+            try:
+                wh.setScreen(screen)
+            except Exception:
+                pass
+        if maximize:
+            self.setGeometry(geo)
+            self.showMaximized()
+        else:
+            w = min(self.width(), max(960, geo.width() - 40))
+            h = min(self.height(), max(640, geo.height() - 40))
+            self.setGeometry(
+                geo.left() + max(0, (geo.width() - w) // 2),
+                geo.top() + max(0, (geo.height() - h) // 2),
+                w,
+                h,
+            )
+            self.showNormal()
+        if hasattr(self.view, "invalidate_surround_buffer"):
+            self.view.invalidate_surround_buffer(rebake=True)
+        self.statusBar().showMessage(
+            f"Moved GM canvas to {screen.name()} ({geo.width()}×{geo.height()}) for Pen Display mode."
+        )
+
+    def set_compact_pen_display_mode(self, enabled: bool):
+        """Collapse or restore side docks to maximize drawing canvas area on a 13.3\" 1080p Pen Display."""
+        from core.tablet import TABLET_CFG, save_tablet_cfg
+        on = bool(enabled)
+        if hasattr(self, "compact_pen_action"):
+            self.compact_pen_action.blockSignals(True)
+            self.compact_pen_action.setChecked(on)
+            self.compact_pen_action.blockSignals(False)
+        if on:
+            self.toggle_tool_options_dock(False)
+            self.toggle_gm_panels(False)
+            self.statusBar().showMessage('13.3" Compact Pen Display Mode ON (Ctrl+Shift+P to restore panels).')
+        else:
+            self.toggle_tool_options_dock(True)
+            self.toggle_gm_panels(True)
+            self.statusBar().showMessage('13.3" Compact Pen Display Mode OFF (side panels restored).')
+        cfg = dict(TABLET_CFG)
+        cfg["compact_13_mode"] = on
+        save_tablet_cfg(cfg)
+
+    def apply_theme(self, theme_dict: dict = None, persist: bool = False):
+        from core.config import build_app_stylesheet
+        from core.theme import ACTIVE_THEME, DEFAULT_THEME, mix_hex, rgba_str, set_active_theme
+        clean = set_active_theme(theme_dict or ACTIVE_THEME, persist=persist)
+        qss = build_app_stylesheet(clean)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(qss)
+        rail_bg = mix_hex(clean["bg_dark"], clean["surface"], 0.32)
+        if hasattr(self, "_left_rail_tb"):
+            self._left_rail_tb.setStyleSheet(
+                f"QToolBar {{ background:{rail_bg}; border:none; border-right:1px solid {clean['border']}; padding:0; }}"
+            )
+        if hasattr(self, "welcome_card"):
+            self.welcome_card.setStyleSheet(
+                f"QFrame#WelcomeCard {{"
+                f"  background: {rgba_str(clean['surface'], 236)};"
+                f"  border: 1px solid {rgba_str(clean['accent_secondary'], 120)};"
+                f"  border-radius: 14px;"
+                f"}}"
+            )
+        if self.player_win is not None and hasattr(self.player_win, "apply_theme"):
+            p_theme = clean if clean.get("sync_players", True) else DEFAULT_THEME
+            self.player_win.apply_theme(p_theme)
+        bridge = getattr(self, "_multiclient_bridge", None)
+        if bridge is not None and bridge.is_running:
+            bridge.push_state_if_changed(force=True)
+        if persist:
+            self.statusBar().showMessage(f"Saved custom theme ({clean.get('preset_name', 'Custom')}).")
 
     def toggle_tool_options_dock(self, visible: bool):
         if hasattr(self, "tool_dock"):
@@ -448,6 +674,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
 
     def set_grid_type(self, gtype):
         Snap.grid_type = gtype
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.refresh_views()
 
     def set_dark(self, v):
@@ -456,6 +684,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         if self.view.pen_color.name() == QColor(old_default).name():
             self.view.pen_color = QColor(DARK_PEN if v else LIGHT_PEN)
             swatch(self.pen_btn, self.view.pen_color)
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.view.viewport().update()
 
     def pick_aoe_color(self):
@@ -698,9 +928,25 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         self.refresh_views()
 
     def refresh_token_geometry(self):
-        for it in self.scene.items():
-            if isinstance(it, TokenItem):
-                it.refresh_geometry()
+        for it in list(TokenItem._instances):
+            try:
+                if it.scene() is self.scene:
+                    it.refresh_geometry()
+            except RuntimeError:
+                TokenItem._instances.discard(it)
+
+    def detach_mirror_for_player_nav(self):
+        """Immediately release Follow-GM lock on independent F10 nav without mutating PlayerFrame mid-drag."""
+        if not self.mirror:
+            return
+        self.mirror = False
+        if hasattr(self, "mirror_chk"):
+            self.mirror_chk.blockSignals(True)
+            self.mirror_chk.setChecked(False)
+            self.mirror_chk.blockSignals(False)
+        if self.player_win is not None and hasattr(self.player_win, "sync_mirror_state"):
+            self.player_win.sync_mirror_state(False)
+        self.update_frame_visibility()
 
     def player_navigated(self):
         if self.player_win is None or getattr(self, "_syncing", False):
@@ -710,10 +956,11 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         try:
             rect = view.mapToScene(view.viewport().rect()).boundingRect()
             self.ensure_frame()
-            self.frame.set_view_rect(rect)
+            self._set_frame_rect_silent(rect)
             name = LEVELS[level_for_zoom(view.transform().m11())][0]
-            self.frame_label.setText(f"Players see {fmt_len(rect.width())} x {fmt_len(rect.height())} "
-                                     f"(1 sq = {name}).")
+            lbl_txt = f"Players see {fmt_len(rect.width())} x {fmt_len(rect.height())} (1 sq = {name})."
+            if self.frame_label.text() != lbl_txt:
+                self.frame_label.setText(lbl_txt)
             if self.mirror:
                 self.mirror = False
                 if hasattr(self, "mirror_chk"):
@@ -733,17 +980,25 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
     def on_dm_view_changed(self):
         if self.ready:
             if self.mirror and self.player_win is not None:
-                self.player_win.view._begin_mirror_fast_nav()
-                t = getattr(self, "_mirror_sync_timer", None)
-                if t is not None:
-                    if not t.isActive():
-                        t.start()
-                else:
-                    self.sync_player_view(fast=True)
+                try:
+                    dm_nav = bool(getattr(self.view, "_is_navigating", False))
+                    if dm_nav:
+                        self.player_win.view._begin_mirror_fast_nav()
+                        t = getattr(self, "_mirror_sync_timer", None)
+                        if t is not None:
+                            if not t.isActive():
+                                t.start()
+                        else:
+                            self.sync_player_view(fast=True)
+                    else:
+                        self.sync_player_view(fast=False)
+                except RuntimeError:
+                    self.player_win = None
             bridge = getattr(self, "_multiclient_bridge", None)
             if bridge is not None and bridge.is_running:
                 bridge.push_camera_realtime()
-            self.schedule_detail()
+            if not getattr(self.view, "_is_navigating", False):
+                self.schedule_detail()
 
     def on_zoom_changed(self):
         if self.ready:
@@ -845,11 +1100,16 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
     def next_number(self, base):
         rx = re.compile(r"^" + re.escape(base) + r"\s+(\d+)$")
         nums = []
-        for t in self.scene.items():
-            if isinstance(t, TokenItem):
+        for t in list(TokenItem._instances):
+            try:
+                if t.scene() is not self.scene:
+                    continue
                 m = rx.match(t.name)
-                if m:
-                    nums.append(int(m.group(1)))
+            except RuntimeError:
+                TokenItem._instances.discard(t)
+                continue
+            if m:
+                nums.append(int(m.group(1)))
         return max(nums, default=0) + 1
 
     def make_tokens(self, sp):
@@ -872,8 +1132,13 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             ox, oy = snapped.x() - size_units / 2, snapped.y() - size_units / 2
         else:
             ox, oy = sp.x() - size_units / 2, sp.y() - size_units / 2
-        occupied = {(round(t.pos().x()), round(t.pos().y())) for t in self.scene.items()
-                    if isinstance(t, TokenItem)}
+        occupied = set()
+        for t in list(TokenItem._instances):
+            try:
+                if t.scene() is self.scene:
+                    occupied.add((round(t.pos().x()), round(t.pos().y())))
+            except RuntimeError:
+                TokenItem._instances.discard(t)
         offsets = []
         if count > 1 and self.arrange_combo.currentText() == "Scatter":
             r = self.spread_spin.value()
@@ -914,6 +1179,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             act.setChecked(k == flr)
             act.blockSignals(False)
         self.apply_floor_visibility()
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.schedule_vision()
         if self.player_win is not None:
             self.player_win.sync_floor()
@@ -930,6 +1197,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self.ghost_floor_action.setChecked(Floors.show_ghost)
             self.ghost_floor_action.blockSignals(False)
         self.apply_floor_visibility()
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
 
     def set_show_contours(self, enabled: bool):
         Elevation.show_contours = bool(enabled)
@@ -937,6 +1206,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             self.contours_action.blockSignals(True)
             self.contours_action.setChecked(Elevation.show_contours)
             self.contours_action.blockSignals(False)
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.refresh_views()
 
     def set_token_altitude(self, tok, alt_ft: float):
@@ -1024,6 +1295,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             it.floor = flr
             moved += 1
         self.apply_floor_visibility()
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.schedule_vision()
         if hasattr(self, "pin_journal_dock"):
             self.pin_journal_dock.refresh_pins()
@@ -1235,6 +1508,8 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
             return []
         self.undo.push(AddCommand(self.scene, items, f"Stamp {pf.get('name', 'Prefab')}"))
         self.apply_floor_visibility()
+        if hasattr(self.view, "_on_scene_mutated_invalidate"):
+            self.view._on_scene_mutated_invalidate()
         self.schedule_vision()
         if hasattr(self, "pin_journal_dock"):
             self.pin_journal_dock.refresh_pins()
@@ -1443,6 +1718,10 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
         """Auto-apply grid, units, diagonals, vision radii, campaign clock, status rings, and GM tables from ruleset JSON."""
         rprof = self.ruleset_manager.get_active_profile() or {}
         rname = self.ruleset_manager.active_ruleset_name or rprof.get("system_name", "Universal")
+        if hasattr(self, "ruleset_pill_btn"):
+            short_rn = rname.split("(")[0].strip() if "(" in rname else rname
+            self.ruleset_pill_btn.setText(f"● {short_rn[:22]}")
+            self.ruleset_pill_btn.setToolTip(f"Active Ruleset: {rname} — click to switch")
         mech = rprof.get("mechanics") or {}
 
         # 1. Grid shape, measurement unit, and diagonal rule
@@ -1724,18 +2003,21 @@ class MainWindow(DockPanelsMixin, SessionControllerMixin, QMainWindow):
 
 
 def main():
+    from core.config import build_app_stylesheet
     from core.paths import BUNDLE_ROOT, bundle_path
+    from core.theme import ACTIVE_THEME
     MAPS_DIR.mkdir(parents=True, exist_ok=True)
     ensure_assets()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLESHEET)
+    app.setStyleSheet(build_app_stylesheet(ACTIVE_THEME))
     app.setApplicationName("InfinityGrid Tabletop")
     for ico in (bundle_path("windows", "infinitygrid.ico"), BUNDLE_ROOT.parent / "windows" / "infinitygrid.ico"):
         if ico.exists():
             app.setWindowIcon(QIcon(str(ico)))
             break
     w = MainWindow()
+    w.apply_theme(ACTIVE_THEME, persist=False)
     w.show()
     w.view.centerOn(0, 0)
     if len(sys.argv) > 1:

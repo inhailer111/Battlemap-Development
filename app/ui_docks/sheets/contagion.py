@@ -1,8 +1,8 @@
 import random
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
 )
 from core.clock_dice import CONTAGION_WEAPON_CLASSES
 from ui_docks.sheets.base import (
@@ -121,7 +121,7 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
     cb_tier.setCurrentIndex(max(0, min(len(tier_labels) - 1, int(s.get("starting_tier", 2)) - 1)))
     cb_tier.currentIndexChanged.connect(lambda i: (s.__setitem__("starting_tier", i + 1), _sync_job_loc(), host._notify_dirty()))
     b_roll_tier = QPushButton("Roll Tier")
-    b_roll_tier.setFixedWidth(72)
+    b_roll_tier.setMinimumWidth(84)
 
     def _roll_tier():
         r = random.randint(1, 4)
@@ -139,15 +139,29 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
     _sync_job_loc()
     lay.addWidget(gb_id)
 
-    # ---- Core Stats
-    gb_stats = QGroupBox("Core Stats (Click to Roll d20 + Stat)")
+    # ---- Core Stats (2x2 Interactive Cards — compact, scannable, zero overflow!)
+    gb_stats = QGroupBox("Core Stats (Tap to Roll d20 + Stat)")
     grid_st = QGridLayout(gb_stats)
-    grid_st.setSpacing(6)
+    grid_st.setSpacing(7)
     stats = s.setdefault("stats", {"brawn": 1, "agility": 1, "wits": 1, "grit": 1})
 
     lbl_hp_max = QLabel()
     lbl_move = QLabel()
     sp_hp_cur = QSpinBox()
+    hp_bar = QProgressBar()
+    hp_bar.setTextVisible(False)
+    hp_bar.setFixedHeight(8)
+
+    def _sync_hp_bar():
+        mx = max(1, hp_bar.maximum())
+        cur = max(0, min(mx, sp_hp_cur.value()))
+        hp_bar.setValue(cur)
+        pct = cur / mx
+        col = "#22c55e" if pct > 0.5 else ("#f59e0b" if pct > 0.25 else "#ef4444")
+        hp_bar.setStyleSheet(
+            f"QProgressBar {{ background:#0b101b; border:1px solid #25334d; border-radius:4px; }}"
+            f"QProgressBar::chunk {{ background:{col}; border-radius:3px; }}"
+        )
 
     def _sync_derived():
         br = int(stats.get("brawn", 1))
@@ -163,11 +177,13 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
         if exh >= 3:
             hp_flags.append("Halved")
         hp_note = f" ({', '.join(hp_flags)})" if hp_flags else ""
-        lbl_hp_max.setText(f"/ {max_hp} Max{hp_note}")
+        lbl_hp_max.setText(f"/ {max_hp}{hp_note}")
         sp_hp_cur.setRange(0, max(30, max_hp + 10))
+        hp_bar.setRange(0, max_hp)
+        _sync_hp_bar()
 
         if "Grappled" in ailments:
-            lbl_move.setText("Move: 0 sq (Grappled)")
+            lbl_move.setText("Move: 0 sq")
         else:
             mv = 2 if "Broken Leg" in ailments else (5 + (ag // 2))
             if s.get("wound_state") == "Wounded (-2)":
@@ -180,18 +196,31 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
             no_sprint = " · No Sprint" if ("Broken Leg" in ailments or exh >= 2 or inf >= 5) else ""
             lbl_move.setText(f"Move: {mv} sq ({mv * 5} ft{no_sprint})")
 
-    for row_i, (key, title, hint) in enumerate((
-        ("brawn", "Brawn", "Melee / Carry"),
-        ("agility", "Agility", "Ranged / Init"),
-        ("wits", "Wits", "Craft / Tech"),
-        ("grit", "Grit", "Panic / Resist"),
+    for idx_st, (key, title, hint) in enumerate((
+        ("brawn", "Brawn", "Melee · Carry"),
+        ("agility", "Agility", "Ranged · Init"),
+        ("wits", "Wits", "Craft · Tech"),
+        ("grit", "Grit", "Panic · Resist"),
     )):
-        lb = QLabel(f"<b>{title}</b> <span style='color:#94a3b8; font-size:10px;'>({hint})</span>")
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background:#111827; border:1px solid #26344f; border-radius:8px; }"
+        )
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(8, 7, 8, 7)
+        cl.setSpacing(5)
+
+        hdr = QLabel(f"<b>{title}</b> <span style='color:#64748b; font-size:10px;'>{hint}</span>")
+        hdr.setStyleSheet("border:none; background:transparent;")
+        cl.addWidget(hdr)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
         sp = QSpinBox()
         sp.setRange(-3, 8)
         sp.setValue(int(stats.get(key, 1)))
         sp.setPrefix("+" if sp.value() >= 0 else "")
-        sp.setFixedWidth(62)
+        sp.setFixedWidth(58)
 
         def _make_stat_cb(k, spin):
             def _cb(val):
@@ -202,8 +231,13 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
             return _cb
 
         sp.valueChanged.connect(_make_stat_cb(key, sp))
-        b_roll = QPushButton(f"Roll {title}")
+        b_roll = QPushButton("Roll d20")
         b_roll.setCursor(Qt.PointingHandCursor)
+        b_roll.setStyleSheet(
+            "QPushButton { background:#1c2d4a; border:1px solid #3b82f6; color:#dbeafe; "
+            "border-radius:6px; padding:4px 8px; font-size:11px; font-weight:700; }"
+            "QPushButton:hover { background:#2563eb; color:#ffffff; }"
+        )
 
         def _make_roll_cb(k, t):
             def _rcb():
@@ -222,36 +256,50 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
             return _rcb
 
         b_roll.clicked.connect(_make_roll_cb(key, title))
-        grid_st.addWidget(lb, row_i, 0)
-        grid_st.addWidget(sp, row_i, 1)
-        grid_st.addWidget(b_roll, row_i, 2)
+        ctrl.addWidget(sp)
+        ctrl.addWidget(b_roll, 1)
+        cl.addLayout(ctrl)
+        grid_st.addWidget(card, idx_st // 2, idx_st % 2)
     lay.addWidget(gb_stats)
 
-    # ---- Health, Wound, Infection, Exhaustion & Stress
+    # ---- Health, Wound, Infection, Exhaustion & Stress (zero horizontal clipping!)
     gb_vit = QGroupBox("Health, Infection, Exhaustion && Stress")
-    f_vit = QFormLayout(gb_vit)
-    f_vit.setSpacing(6)
+    v_vit = QVBoxLayout(gb_vit)
+    v_vit.setSpacing(8)
 
+    # Visual HP gauge + controls
+    v_vit.addWidget(hp_bar)
     hp_row = QHBoxLayout()
+    hp_row.setSpacing(5)
+    lbl_hp_tag = QLabel("<b>HP</b>")
     sp_hp_cur.setValue(int(s.get("hp_cur", 12)))
     sp_hp_cur.setFixedWidth(56)
-    sp_hp_cur.valueChanged.connect(lambda v: (s.__setitem__("hp_cur", v), host._notify_dirty()))
-    b_dmg = QPushButton("-1")
-    b_dmg.setFixedWidth(28)
-    b_dmg.setStyleSheet("padding:2px;")
+    sp_hp_cur.valueChanged.connect(lambda v: (s.__setitem__("hp_cur", v), _sync_hp_bar(), host._notify_dirty()))
+    b_dmg = QPushButton("−1")
+    b_dmg.setFixedWidth(30)
+    b_dmg.setStyleSheet("padding:3px;")
     b_dmg.clicked.connect(lambda: sp_hp_cur.setValue(max(0, sp_hp_cur.value() - 1)))
     b_heal = QPushButton("+1")
-    b_heal.setFixedWidth(28)
-    b_heal.setStyleSheet("padding:2px;")
+    b_heal.setFixedWidth(30)
+    b_heal.setStyleSheet("padding:3px;")
     b_heal.clicked.connect(lambda: sp_hp_cur.setValue(sp_hp_cur.value() + 1))
-    lbl_move.setStyleSheet("color:#93c5fd; font-weight:bold; font-size:11px;")
+    lbl_hp_max.setStyleSheet("color:#94a3b8; font-weight:700; font-size:11px;")
+    lbl_move.setStyleSheet(
+        "background:#16233a; color:#93c5fd; border:1px solid #2b4470; "
+        "border-radius:5px; padding:2px 7px; font-weight:700; font-size:11px;"
+    )
+    hp_row.addWidget(lbl_hp_tag)
     hp_row.addWidget(b_dmg)
     hp_row.addWidget(sp_hp_cur)
     hp_row.addWidget(b_heal)
     hp_row.addWidget(lbl_hp_max)
     hp_row.addStretch()
     hp_row.addWidget(lbl_move)
-    f_vit.addRow("HP", hp_row)
+    v_vit.addLayout(hp_row)
+
+    f_vit = QFormLayout()
+    f_vit.setSpacing(7)
+    v_vit.addLayout(f_vit)
 
     cb_wound = QComboBox()
     cb_wound.addItems(["Healthy", "Wounded (-2)", "Critical / Bleeding Out"])
@@ -260,10 +308,9 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
     cb_wound.currentTextChanged.connect(lambda v: (s.__setitem__("wound_state", v), _sync_derived(), host._notify_dirty()))
     f_vit.addRow("Wounds", cb_wound)
 
-    inf_row = QHBoxLayout()
-    inf_row.setSpacing(4)
     trk_inf = BoxTrackWidget(6, int(s.get("infection", 0)), "#a855f7", ["1", "2", "3", "4", "5", "6!"])
     lbl_inf_stage = QLabel()
+    lbl_inf_stage.setWordWrap(True)
     lbl_inf_stage.setStyleSheet("color:#d8b4fe; font-size:11px;")
 
     def _inf_desc(v: int) -> str:
@@ -279,20 +326,26 @@ def build_sheet_widget(host, s: dict, rprof: dict) -> QWidget:
 
     lbl_inf_stage.setText(_inf_desc(int(s.get("infection", 0))))
     trk_inf.valueChanged.connect(lambda v: (s.__setitem__("infection", v), lbl_inf_stage.setText(_inf_desc(v)), _sync_derived(), host._notify_dirty()))
-    b_grit_inf = QPushButton("Grit")
-    b_grit_inf.setFixedWidth(44)
+    b_grit_inf = QPushButton("Roll Grit (11+)")
+    b_grit_inf.setCursor(Qt.PointingHandCursor)
     b_grit_inf.setToolTip("Roll d20 + Grit (11+ resists infection fever)")
-    b_grit_inf.setStyleSheet("QPushButton { background:#581c87; border-color:#a855f7; padding:2px 4px; font-size:11px; }")
+    b_grit_inf.setStyleSheet(
+        "QPushButton { background:#4c1d95; border:1px solid #a855f7; color:#f3e8ff; "
+        "border-radius:6px; padding:3px 9px; font-size:11px; font-weight:700; }"
+        "QPushButton:hover { background:#6d28d9; }"
+    )
     b_grit_inf.clicked.connect(lambda: host.rollRequested.emit(
         f"1d20{int(stats.get('grit', 0)):+d}" if int(stats.get("grit", 0)) != 0 else "1d20",
         f"{host._char_label()} · Infection Resistance (Grit 11+)",
     ))
-    inf_row.addWidget(trk_inf, 1)
-    inf_row.addWidget(b_grit_inf)
+    inf_sub = QHBoxLayout()
+    inf_sub.setSpacing(6)
+    inf_sub.addWidget(lbl_inf_stage, 1)
+    inf_sub.addWidget(b_grit_inf)
     inf_wrap = QVBoxLayout()
-    inf_wrap.setSpacing(2)
-    inf_wrap.addLayout(inf_row)
-    inf_wrap.addWidget(lbl_inf_stage)
+    inf_wrap.setSpacing(4)
+    inf_wrap.addWidget(trk_inf)
+    inf_wrap.addLayout(inf_sub)
     f_vit.addRow("Infection", inf_wrap)
 
     lbl_exh_state = QLabel()
