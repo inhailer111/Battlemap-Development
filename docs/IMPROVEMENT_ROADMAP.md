@@ -109,9 +109,56 @@
 
 ---
 
+## 5. Viewport, Camera & Low-Res Surround Buffer (`app/map_canvas/views.py`)
+
+**Goal:** Eliminate panning/zooming hitches and the ultra-blurry surround buffer **without** blowing up RAM or CPU usage on low-end hardware.
+
+### Verified root causes
+1. **Why the surround buffer looks super low-res (lines 277–282):**
+   ```python
+   max_side = 1080.0 if is_pv else 1280.0
+   s_scale = min(0.35, max_side / max(1.0, float(max(vw * 3, vh * 3))))
+   ```
+   A `3×3` viewport crammed into a `1280 px` max side drops to **`~0.22×` scale on a 1920×1080 screen** (every pixel stretched **~4.5×**) — and even on smaller screens it's hard-capped at `0.35×` (`~3×` blur).
+   *(Note: This blur comes from the single `max_side = 1280` / `0.35` scale cap in `_refresh_surround_buffer()`, not just mipmap level selection.)*
+2. **Double synchronous render inside `paintEvent()` (lines 396–410):**  
+   When panning within 10% of the surround edge or zooming past `2.35×` / `0.42×`, `_paint_nav_proxy()` synchronously calls **both** `_refresh_surround_buffer()` (renders 3×3 screens) **and** `_refresh_nav_proxy()` (renders the crisp center right afterward) on the Qt UI thread mid-gesture.
+3. **Cold-capture stall on every gesture start (lines 346–360):**  
+   `_begin_dm_fast_nav(capture_proxy=True)` clears `_proxy_pm = None` before the first frame of a pan/zoom, and `_on_dm_nav_settled()` clears `_proxy_pm = None` again on pause while toggling `FullViewportUpdate` ↔ `SmartViewportUpdate` and calling `refresh_token_geometry()` / `sync_player_view(fast=False)`. Every new flick pays a cold re-capture stall.
+4. **Nearest-neighbor upscaling shimmer (lines 442 & 456):**  
+   Both surround and center proxies blit with `QPainter.SmoothPixmapTransform = False`, turning `~4.5×` upscaling into chunky blocks during motion.
+5. **Integer scrollbar drift & anchor wobble (lines 548–558 & 1637–1643):**  
+   `zoom()` rounds `vp_pos` via `QPoint(round(...))` before `mapToScene()`, and both `centerOn()` and `h.setValue(h.value() - d.x())` snap to integer scrollbars—causing micro-stutter and cursor drift on repeated wheel ticks, trackpads, or tablet pens.
+
+### Recommended low-memory, crisp-texture fix
+1. **Replace the single `3×3` `1280 px` bitmap with a capped LRU tile cache (`512×512` tiles):**
+   - Each `512×512` RGBA tile uses **`~1 MB` RAM**.
+   - Capping the LRU cache at **`16–20` tiles (`~16–20 MB` max RAM)** lets you keep tiles near **`0.85×–1.0×` resolution** (crisp textures!) while panning in any direction—instead of crushing 9 screens into `1280 px`.
+   - Alternatively, as a smaller first step: drop the surround margin from `3×3` to **`2×2`** (or `1.6×–2.0×`) and raise `s_scale` / `max_side` so pixel stretch stays under `~1.5×`.
+   - Render newly exposed tiles **incrementally (1 tile per tick / idle bake)** instead of baking a full `3×3` region inside `paintEvent()`.
+2. **Keep a warm proxy across gestures:**  
+   Never set `_proxy_pm = None` before frame 1 of a pan/zoom—blit the last rendered frame immediately while refreshing only what's needed.
+3. **Never bake the surround buffer inside `paintEvent()`:**  
+   Only defer surround/edge-tile baking to `_surround_idle_timer` (after settle or between frames).
+4. **Turn on `SmoothPixmapTransform` when scaling:**  
+   Use bilinear filtering whenever `cur_z != proxy_z` (zooming); keep `False` for 1:1 pure pans where pixel-exact blit is fastest and sharpest.
+5. **Preserve subpixel camera math & coalesce wheel ticks:**  
+   Keep `vp_pos` as `QPointF`, accumulate float pan residuals between `mouseMoveEvent` calls (or migrate to a float `(cam_x, cam_y, zoom)` camera), and coalesce rapid `wheelEvent` ticks to ~16 ms so `refresh_level()` / `on_zoom_changed()` fire at most once per frame.
+
+---
+
+## Low-End Hardware Guardrails
+Keep every change in this roadmap aligned with the repo's existing low-spec design (`PySide6`-only runtime, `nogil` Cython kernels with pure-Python fallbacks in `app/core/_fast_kernels.pyx`, palette reuse):
+- **Zero new runtime dependencies.**
+- **One-time worldgen budgets:** Coarse A\* road routing (`128×128` grid) and ~30–40 suitability samples run *once* at world creation (not per frame) and can drop into `_fast_kernels.pyx` if needed.
+- **Net runtime wins:** Revision counters (`client.js`), cone-angle deduplication (`raycast.py`), bulk XOR unmasking (`server.py`), spatial rect buckets (`worldgen2.py`), and warm-proxy/tile-cache panning all *reduce* CPU/frame work on older hardware.
+
+---
+
 ## Suggested Implementation Order
 1. Add the small `pytest` suite (Cython parity + WebSocket frame tests + deterministic worldgen).
-2. Fix `_read_ws_frame` mid-frame error handling, fast XOR unmasking, and narrow/log silent `except` blocks in `server.py` and `relay_server.py`.
-3. Add `sheets_rev` / `rules_rev` / `rolls_rev` in `state_serializer.py` & `client.js`, and deduplicate angles in `visibility_cone_polygon`.
-4. Flip `WorldGen` ordering (`rivers` first) → add site suitability scoring → add coarse A\* road routing → orient town spines along incoming highways/rivers.
-5. Split `worldgen2.py` and the 400–600 line UI builders as you touch them, and add a root `README.md`.
+2. Fix viewport smoothness & crisp panning in `app/map_canvas/views.py` (stop clearing `_proxy_pm` on gesture start, move surround baking out of `paintEvent()`, enable `SmoothPixmapTransform` when zooming, coalesce wheel ticks, then swap the `3×3` `1280 px` bitmap for a capped `512×512` LRU tile cache).
+3. Fix `_read_ws_frame` mid-frame error handling, fast XOR unmasking, and narrow/log silent `except` blocks in `server.py` and `relay_server.py`.
+4. Add `sheets_rev` / `rules_rev` / `rolls_rev` in `state_serializer.py` & `client.js`, and deduplicate angles in `visibility_cone_polygon`.
+5. Flip `WorldGen` ordering (`rivers` first) → add site suitability scoring → add coarse A\* road routing → orient town spines along incoming highways/rivers.
+6. Split `worldgen2.py` and the 400–600 line UI builders as you touch them, and add a root `README.md`.
